@@ -62,4 +62,32 @@ describe("TtftRegistry", () => {
     expect(s1Fired).toBe(true);
     expect(s2Fired).toBe(true);
   });
+
+  test("dispose clears every armed timer and none fire", async () => {
+    let s1Fired = false;
+    let s2Fired = false;
+    registry.arm("s1", 10, () => {
+      s1Fired = true;
+    });
+    registry.arm("s2", 20, () => {
+      s2Fired = true;
+    });
+    registry.dispose();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(s1Fired).toBe(false);
+    expect(s2Fired).toBe(false);
+    expect(registry.has("s1")).toBe(false);
+    expect(registry.has("s2")).toBe(false);
+  });
+
+  test("arm after dispose never fires", async () => {
+    registry.dispose();
+    let fired = false;
+    registry.arm("s1", 10, () => {
+      fired = true;
+    });
+    expect(registry.has("s1")).toBe(false);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(fired).toBe(false);
+  });
 });
