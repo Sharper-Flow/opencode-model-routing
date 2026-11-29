@@ -10,9 +10,12 @@
 //   - When cooldownStore is undefined, behavior is unchanged from the
 //     original in-memory-only semantics: cooldown() returns Promise.resolve()
 //     and isInCooldown() consults only the in-memory Map.
-//   - isInCooldown() does read-through: when the in-memory Map misses,
-//     consults cooldownStore; if a fresh entry is found, writes it back
-//     to the in-memory Map so subsequent reads are cache-local.
+//   - isInCooldown() does read-through: when the in-memory Map holds no
+//     cooling record for the key (missing, or healthy after an expiry or
+//     a clear), consults cooldownStore; if a fresh entry is found, writes
+//     it back to the in-memory Map so subsequent reads are cache-local.
+//     A healthy record is therefore not final: a cooldown a sibling starts
+//     or extends later is still adopted.
 //   - The store is authoritative for a cooling record it is known to hold
 //     (`persisted`). Every isInCooldown() on such a record re-reads the
 //     store (TTL-cached), so `omr-cooldown reset` from another process
@@ -141,38 +144,41 @@ export class ModelHealthMap {
   /**
    * Returns true if the model is currently within its cooldown window.
    *
-   * Read-through semantics: when the in-memory Map misses AND a
-   * cooldownStore is configured, consults the persistent Map. If a fresh
-   * (non-expired) entry exists there, writes it back to the in-memory Map
-   * so subsequent reads are cache-local and the existing side-effect
-   * (expiry → upgrade to "healthy") applies uniformly.
+   * Live record: answered from memory while its persist is pending or
+   * failed. A record the store is known to hold (`persisted`) is re-checked
+   * against the store on every call; the read is TTL-cached, so this costs
+   * one file read per COOLDOWN_CACHE_TTL_MS at most. An entry that is gone
+   * or expired in the store clears the record; a different expiresAt is
+   * adopted.
    *
-   * Store authority: a cooling record the store is known to hold
-   * (`persisted`) is re-checked against the store on every call. The
-   * store's read is TTL-cached, so this costs one file read per
-   * COOLDOWN_CACHE_TTL_MS at most. An entry that is gone or expired in
-   * the store clears the record; a different expiresAt is adopted. An
-   * unpersisted record (persist pending or failed) stays in-memory-only.
-   *
-   * Side-effect: if the cooldown has expired (in-memory or persistent),
-   * the record is upgraded to "healthy" so the caller sees a consistent
-   * view.
+   * Read-through semantics: when the Map holds no live cooling record for
+   * the key (missing, lapsed, or cleared) AND a cooldownStore is
+   * configured, consults the persistent Map. A lapsed record is upgraded
+   * to "healthy" first. If a fresh (non-expired) entry exists there, it is
+   * written back as a `persisted` cooling record, so later reads take the
+   * live-record path above.
    */
   isInCooldown(key: ModelKey): boolean {
     const now = this.now();
     const r = this.records.get(key);
-    if (r) {
-      if (r.state !== "cooling") return false;
-      if (r.cooldownUntil <= now) return this.markHealthy(key);
-      if (!r.persisted || !this.cooldownStore) return true;
+    if (r?.state === "cooling") {
+      if (r.cooldownUntil > now) {
+        if (!r.persisted || !this.cooldownStore) return true;
 
-      const stored = this.cooldownStore.readCooldowns().get(key);
-      if (!stored || stored.expiresAt <= now) return this.markHealthy(key);
-      r.cooldownUntil = stored.expiresAt;
-      return true;
+        const stored = this.cooldownStore.readCooldowns().get(key);
+        if (!stored || stored.expiresAt <= now) return this.markHealthy(key);
+        r.cooldownUntil = stored.expiresAt;
+        return true;
+      }
+
+      // The record's own window lapsed. A sibling may have renewed the
+      // cooldown since this record was written, so drop the record and let
+      // the read-through speak for the store.
+      this.markHealthy(key);
     }
 
-    // In-memory miss. Consult cooldownStore if configured (read-through).
+    // No cooling record in memory (missing, expired or cleared). Consult
+    // cooldownStore if configured (read-through).
     if (!this.cooldownStore) return false;
 
     const persistent = this.cooldownStore.readCooldowns().get(key);
