@@ -205,6 +205,22 @@ describe("ModelHealthMap with cooldownStore — read-through (cross-process)", (
     expect(m.isInCooldown("a/one" as ModelKey)).toBe(true);
   });
 
+  test("an unpersisted record that lapses with no store entry reads false", async () => {
+    let virtualNow = baseNow;
+    const fakeStore = {
+      persistCooldown: async (): Promise<void> => {
+        throw new Error("simulated persist failure");
+      },
+      readCooldowns: () => new Map(),
+    };
+    const m = new ModelHealthMap(() => virtualNow, fakeStore as any);
+    await m.cooldown("a/one" as ModelKey, 5_000, "rate_limit");
+    expect(m.isInCooldown("a/one" as ModelKey)).toBe(true);
+    virtualNow += 5_001;
+    expect(m.isInCooldown("a/one" as ModelKey)).toBe(false);
+    expect(m.get("a/one" as ModelKey).state).toBe("healthy");
+  });
+
   test("persisted record consults cooldownStore; a cleared entry frees the model", async () => {
     const entries = new Map<
       ModelKey,
@@ -294,9 +310,9 @@ describe("ModelHealthMap with cooldownStore — read-through (cross-process)", (
           [
             "sibling/cooldown",
             {
-              expiresAt: virtualNow + 5_000,
+              expiresAt: baseNow + 5_000,
               reason: "rate_limit",
-              setAt: virtualNow,
+              setAt: baseNow,
             },
           ],
         ]),
@@ -377,6 +393,138 @@ describe("FallbackStore — passes cooldownStore to ModelHealthMap", () => {
     expect(cleared).toEqual([key]);
 
     // Past the read cache TTL, both live maps see the clear.
+    virtualNow += COOLDOWN_CACHE_TTL_MS + 1;
+    expect(storeA.health.isInCooldown(key)).toBe(false);
+    expect(storeB.health.isInCooldown(key)).toBe(false);
+  });
+
+  test("FallbackStore with cooldownStore: a live map adopts a sibling's cooldown renewed after expiry", async () => {
+    let virtualNow = baseNow;
+    const clock = () => virtualNow;
+    const storeA = new FallbackStore(
+      clock,
+      new CooldownStore(cooldownPath, { now: clock }),
+    );
+    const storeB = new FallbackStore(
+      clock,
+      new CooldownStore(cooldownPath, { now: clock }),
+    );
+    const key = "openai/gpt-5.6-sol" as ModelKey;
+
+    // B observes a failure; A, already running, reads it through the store.
+    await storeB.health.cooldown(key, 60_000, "quota_exhausted");
+    expect(storeA.health.isInCooldown(key)).toBe(true);
+
+    // The window ends and A has seen the model healthy again.
+    virtualNow += 60_000 + COOLDOWN_CACHE_TTL_MS + 1;
+    expect(storeA.health.isInCooldown(key)).toBe(false);
+
+    // B observes a new failure on the same model.
+    await storeB.health.cooldown(key, 60_000, "quota_exhausted");
+
+    // Past the read cache TTL, A sees the new cooldown like a process that
+    // starts now does.
+    virtualNow += COOLDOWN_CACHE_TTL_MS + 1;
+    expect(storeA.health.isInCooldown(key)).toBe(true);
+    const fresh = new FallbackStore(
+      clock,
+      new CooldownStore(cooldownPath, { now: clock }),
+    );
+    expect(fresh.health.isInCooldown(key)).toBe(true);
+  });
+
+  test("FallbackStore with cooldownStore: a live map adopts a sibling's renewal made before its own window lapses", async () => {
+    let virtualNow = baseNow;
+    const clock = () => virtualNow;
+    const storeA = new FallbackStore(
+      clock,
+      new CooldownStore(cooldownPath, { now: clock }),
+    );
+    const storeB = new FallbackStore(
+      clock,
+      new CooldownStore(cooldownPath, { now: clock }),
+    );
+    const key = "openai/gpt-5.6-sol" as ModelKey;
+
+    await storeB.health.cooldown(key, 60_000, "quota_exhausted");
+    expect(storeA.health.isInCooldown(key)).toBe(true);
+
+    // B fails again before A's window ends. A makes no read in between, so
+    // its own record still ends at the first expiry.
+    virtualNow += 30_000;
+    await storeB.health.cooldown(key, 60_000, "quota_exhausted");
+
+    // A's first read after its own window lapsed sees B's longer one.
+    virtualNow += 30_000 + COOLDOWN_CACHE_TTL_MS + 1;
+    expect(storeA.health.isInCooldown(key)).toBe(true);
+
+    // Once B's window ends too, A is free again.
+    virtualNow += 30_000 + COOLDOWN_CACHE_TTL_MS + 1;
+    expect(storeA.health.isInCooldown(key)).toBe(false);
+  });
+
+  test("FallbackStore with cooldownStore: an expired cooldown stays expired in a live map", async () => {
+    let virtualNow = baseNow;
+    const clock = () => virtualNow;
+    const storeA = new FallbackStore(
+      clock,
+      new CooldownStore(cooldownPath, { now: clock }),
+    );
+    const storeB = new FallbackStore(
+      clock,
+      new CooldownStore(cooldownPath, { now: clock }),
+    );
+    const key = "openai/gpt-5.6-sol" as ModelKey;
+
+    await storeB.health.cooldown(key, 60_000, "quota_exhausted");
+    expect(storeA.health.isInCooldown(key)).toBe(true);
+
+    // A re-reads the store shortly before the window ends, so its read cache
+    // still holds the entry at expiry.
+    virtualNow += 59_000;
+    expect(storeA.health.isInCooldown(key)).toBe(true);
+    virtualNow += 1_500;
+    expect(storeA.health.isInCooldown(key)).toBe(false);
+
+    // No sibling renews. A stays healthy while the cache still serves the
+    // expired entry, and after a fresh read drops it.
+    virtualNow += 500;
+    expect(storeA.health.isInCooldown(key)).toBe(false);
+    virtualNow += COOLDOWN_CACHE_TTL_MS + 1;
+    expect(storeA.health.isInCooldown(key)).toBe(false);
+    expect(storeA.health.get(key).state).toBe("healthy");
+  });
+
+  test("FallbackStore with cooldownStore: clearCooldowns after a sibling's renewal frees the map that adopted it", async () => {
+    let virtualNow = baseNow;
+    const clock = () => virtualNow;
+    const storeA = new FallbackStore(
+      clock,
+      new CooldownStore(cooldownPath, { now: clock }),
+    );
+    const storeB = new FallbackStore(
+      clock,
+      new CooldownStore(cooldownPath, { now: clock }),
+    );
+    const cli = new CooldownStore(cooldownPath, { now: clock });
+    const key = "openai/gpt-5.6-sol" as ModelKey;
+
+    await storeB.health.cooldown(key, 60_000, "quota_exhausted");
+    expect(storeA.health.isInCooldown(key)).toBe(true);
+    virtualNow += 60_000 + COOLDOWN_CACHE_TTL_MS + 1;
+    expect(storeA.health.isInCooldown(key)).toBe(false);
+    await storeB.health.cooldown(key, 60_000, "quota_exhausted");
+    virtualNow += COOLDOWN_CACHE_TTL_MS + 1;
+    expect(storeA.health.isInCooldown(key)).toBe(true);
+
+    // `omr-cooldown reset --model openai/gpt-5.6-sol` from a third process.
+    const { cleared } = await cli.clearCooldowns(key);
+    expect(cleared).toEqual([key]);
+
+    // Past the read cache TTL, both live maps see the clear and stay freed.
+    virtualNow += COOLDOWN_CACHE_TTL_MS + 1;
+    expect(storeA.health.isInCooldown(key)).toBe(false);
+    expect(storeB.health.isInCooldown(key)).toBe(false);
     virtualNow += COOLDOWN_CACHE_TTL_MS + 1;
     expect(storeA.health.isInCooldown(key)).toBe(false);
     expect(storeB.health.isInCooldown(key)).toBe(false);
