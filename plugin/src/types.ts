@@ -89,6 +89,7 @@ export interface ReplayResult {
   // parent's Task tool will spawn a replacement that hits preemptive
   // redirect instead.
   subagentSkipped?: boolean;
+  subagentKept?: boolean;
   // True when the failure belonged to a different agent than the session's
   // tracked agent (the compaction case): the failing model was cooled under
   // existing category rules and NOTHING else happened — no chain advance,

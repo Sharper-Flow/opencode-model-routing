@@ -279,6 +279,43 @@ test("notice success logs the handoff reason", async () => {
   });
 });
 
+test("handoff logs and cools the failed model, not the selected model", async () => {
+  const { ctx, client } = fixture();
+  ctx.store.sessions.get("child").currentModel = "b/two";
+  const lines: string[] = [];
+  ctx.logger = createLogger({
+    minLevel: "info",
+    write: (line) => lines.push(line),
+  });
+  await failRequest(ctx, client);
+  const skip = lines
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .find((line) => line.event === "fallback.subagent_skip");
+  expect(skip).toMatchObject({ from: "a/one", failedModel: "a/one" });
+  expect(ctx.store.health.isInCooldown("a/one")).toBe(true);
+  expect(ctx.store.health.isInCooldown("b/two")).toBe(false);
+});
+
+for (const [name, sessionInfo, expected] of [
+  ["child", { parentID: "parent" }, "a/one"],
+  ["root", {}, "b/two"],
+] as const) {
+  test(`exhausted ${name} log attributes its from model`, async () => {
+    const { ctx, client } = fixture({ sessionInfo }, ["a/one"]);
+    ctx.store.sessions.get("child").currentModel = "b/two";
+    const lines: string[] = [];
+    ctx.logger = createLogger({
+      minLevel: "warn",
+      write: (line) => lines.push(line),
+    });
+    await failRequest(ctx, client);
+    const exhausted = lines
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .find((line) => line.event === "fallback.exhausted");
+    expect(exhausted).toMatchObject({ from: expected });
+  });
+}
+
 test("notice failure is logged once and does not prevent abort", async () => {
   const { ctx, client } = fixture({
     syntheticError: new Error("notice refused"),
@@ -417,6 +454,202 @@ test("V2 retry hook posts to parent before interrupting child", async () => {
     cleanup?.();
   }
 });
+
+test("V2 relaunch keeps the helper when the failure came from a model it was already redirected off", async () => {
+  const { session, calls, hooks } = v2Fixture();
+  const cleanup = await setupV2Plugin({
+    session,
+    options: {
+      agents: {
+        scout: {
+          fallback_models: ["zai/glm", "minimax/flash"],
+        },
+      },
+    },
+  });
+  try {
+    // The parent relaunched the helper after its first 429, so the primary is
+    // already cooling and the context hook redirects this child to the fallback.
+    await hooks.get("retry")?.({
+      sessionID: "first",
+      agent: "scout",
+      model: { providerID: "zai", id: "glm" },
+      error: { type: "provider.rate-limit", status: 429, message },
+      attempt: 1,
+      decision: { retry: true, delay: 1000 },
+    });
+    await hooks.get("context")?.({
+      sessionID: "child",
+      agent: "scout",
+      model: { providerID: "zai", id: "glm" },
+    });
+    expect(calls.filter((call) => call.method === "switchModel")).toEqual([
+      {
+        method: "switchModel",
+        args: {
+          sessionID: "child",
+          model: { providerID: "minimax", id: "flash" },
+        },
+      },
+    ]);
+    calls.length = 0;
+
+    // The in-flight request still reached the primary (the AL-236 gap), so the
+    // retry hook names it as the failed model although the session is on the
+    // healthy fallback.
+    const retry = {
+      sessionID: "child",
+      agent: "scout",
+      model: { providerID: "zai", id: "glm" },
+      error: { type: "provider.rate-limit", status: 429, message },
+      attempt: 2,
+      decision: { retry: true, delay: 1000 },
+    };
+    await hooks.get("retry")?.(retry);
+
+    expect(retry.decision).toEqual({ retry: true, delay: 1000 });
+    expect(calls.filter((call) => call.method === "interrupt")).toEqual([]);
+    expect(calls.filter((call) => call.method === "synthetic")).toEqual([]);
+  } finally {
+    cleanup?.();
+  }
+});
+
+for (const nextAttempt of [2, 3]) {
+  test(`V2 child hands back a rate-limited fallback once on terminal attempt ${nextAttempt}`, async () => {
+    const { session, calls, hooks } = v2Fixture();
+    const cleanup = await setupV2Plugin({
+      session,
+      options: {
+        agents: {
+          scout: {
+            fallback_models: ["zai/glm", "minimax/flash", "other/three"],
+          },
+        },
+      },
+    });
+    try {
+      const error = { type: "provider.rate-limit", status: 429, message };
+      await hooks.get("retry")?.({
+        sessionID: "first",
+        agent: "scout",
+        model: { providerID: "zai", id: "glm" },
+        error,
+        attempt: 1,
+        decision: { retry: true, delay: 1000 },
+      });
+      await hooks.get("context")?.({
+        sessionID: "child",
+        agent: "scout",
+        model: { providerID: "zai", id: "glm" },
+      });
+      await hooks.get("retry")?.({
+        sessionID: "child",
+        agent: "scout",
+        model: { providerID: "zai", id: "glm" },
+        error,
+        attempt: 2,
+        decision: { retry: true, delay: 1000 },
+      });
+      calls.length = 0;
+      const terminal = {
+        sessionID: "child",
+        agent: "scout",
+        model: { providerID: "minimax", id: "flash" },
+        error,
+        attempt: nextAttempt,
+        decision: { retry: false },
+      };
+      await hooks.get("retry")?.(terminal);
+      await hooks.get("retry")?.(terminal);
+      expect(calls.filter((call) => call.method === "interrupt")).toEqual([
+        { method: "interrupt", args: { sessionID: "child", resume: false } },
+      ]);
+      const notices = calls.filter((call) => call.method === "synthetic");
+      expect(notices).toHaveLength(1);
+      expect(notices[0]?.args).toMatchObject({
+        sessionID: "parent",
+        metadata: {
+          failedModel: "minimax/flash",
+          nextModel: "other/three",
+        },
+      });
+      calls.length = 0;
+      await hooks.get("context")?.({
+        sessionID: "replacement",
+        agent: "scout",
+        model: { providerID: "minimax", id: "flash" },
+      });
+      expect(calls.filter((call) => call.method === "switchModel")).toEqual([
+        {
+          method: "switchModel",
+          args: {
+            sessionID: "replacement",
+            model: { providerID: "other", id: "three" },
+          },
+        },
+      ]);
+    } finally {
+      cleanup?.();
+    }
+  });
+}
+
+for (const failure of ["host veto", "switch rejected"] as const) {
+  test(`V2 relaunch still hands back the child on ${failure}`, async () => {
+    const { session, calls, hooks } = v2Fixture();
+    if (failure === "switch rejected") {
+      session.switchModel = async () => {
+        throw new Error("switch rejected");
+      };
+    }
+    const cleanup = await setupV2Plugin({
+      session,
+      options: {
+        agents: { scout: { fallback_models: ["zai/glm", "minimax/flash"] } },
+      },
+    });
+    try {
+      const error = { type: "provider.rate-limit", status: 429, message };
+      await hooks.get("retry")?.({
+        sessionID: "first",
+        agent: "scout",
+        model: { providerID: "zai", id: "glm" },
+        error,
+        attempt: 1,
+        decision: { retry: true, delay: 1000 },
+      });
+      await hooks.get("context")?.({
+        sessionID: "child",
+        agent: "scout",
+        model: { providerID: "zai", id: "glm" },
+      });
+      calls.length = 0;
+      const retry: {
+        sessionID: string;
+        agent: string;
+        model: { providerID: string; id: string };
+        error: typeof error;
+        attempt: number;
+        decision: { retry: boolean; delay?: number };
+      } = {
+        sessionID: "child",
+        agent: "scout",
+        model: { providerID: "zai", id: "glm" },
+        error,
+        attempt: 2,
+        decision: { retry: failure !== "host veto", delay: 1000 },
+      };
+      await hooks.get("retry")?.(retry);
+      expect(retry.decision).toEqual({ retry: false });
+      expect(calls.filter((call) => call.method === "interrupt")).toEqual([
+        { method: "interrupt", args: { sessionID: "child", resume: false } },
+      ]);
+    } finally {
+      cleanup?.();
+    }
+  });
+}
 
 test("V2 host without synthetic still interrupts the child", async () => {
   const fixture = v2Fixture();
