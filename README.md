@@ -70,6 +70,9 @@ Recovery details:
   immediately re-probe a dead model.
 - **Sub-agent aware**: the failed model is cooled when applicable, and a fresh
   replacement passes through preemptive routing instead of a mid-turn replay.
+  On OpenCode 2, when a rate-limited request reached an old model after a
+  different healthy model was selected, a host-approved retry keeps the same
+  child running on the selected model.
   When supported, the plugin queues a notice for the parent before requesting
   cancellation, naming the cause, failed model and any fallback candidate.
   A fresh launch may route differently, and cancellation is not guaranteed.

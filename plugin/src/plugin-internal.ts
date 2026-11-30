@@ -711,15 +711,9 @@ export async function handleChatMessage(
     familyVeto,
   );
 
-  // Record the model actually about to serve this dispatch — captured AFTER
-  // the availability preflight and preemptive skip, either of which may have
-  // redirected output.message.model to a healthy chain entry. Under the V2
-  // context hook the redirect is not yet visible to the host: applyRedirect
-  // must push it onto the session (switchModel) BEFORE anything records the
-  // served model, so the bookkeeping names the model the request will really
-  // use. A failed apply is rolled back to the original model — recording the
-  // redirect target would attribute the next failure to a model that never
-  // served.
+  // Record the accepted selection after preflight and preemptive routing.
+  // V2 switchModel selects subsequent requests; an already prepared request can
+  // still reach the old model. A rejected switch retains the original selection.
   const servedModel = output.message.model;
   if (servedModel) {
     const servedKey =
@@ -1221,6 +1215,8 @@ interface TypedFailureInput {
   attributedAgent?: string | null;
   // Bounded failure text supplies a reset boundary without changing attribution.
   errorText?: string;
+  nativeRetryApproved?: boolean;
+  retryAttempt?: number;
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -1327,19 +1323,33 @@ async function handleFailureSignal(
     attributedAgent ??= attributed.agent;
   }
 
-  // Family correlation uses session+category rather than the mutable
-  // currentModel (attemptFallback advances currentModel before the
-  // terminal error/message update can arrive; including it would defeat
-  // the retry-status → terminal-error correlation validated in design
-  // review). The attributed call's assistant message id joins the key so
-  // the model-less copy of one call cannot swallow the identity-carrying
-  // copy of a DIFFERENT call — copies of the same call (host retries
-  // included) still dedup to a single dispatch.
-  const familyKey = `${input.sessionId}\u0000${input.category}\u0000${messageId ?? ""}`;
+  // Correlate failure copies by session, category, and available message ID.
+  // A V2 subagent rate limit with structured model and attempt collapses
+  // duplicate deliveries of that pair, but permits distinct attempts or models.
+  const isSubagent =
+    input.source === "v2_retry"
+      ? await detectSubagent(input.sessionId, client, ctx.store)
+      : undefined;
+  const scopedRetry =
+    isSubagent &&
+    input.category === "rate_limit" &&
+    input.failedModel &&
+    input.retryAttempt !== undefined;
+  const familyKey = scopedRetry
+    ? JSON.stringify([
+        input.sessionId,
+        input.category,
+        messageId ?? null,
+        failedModel,
+        input.retryAttempt,
+      ])
+    : `${input.sessionId}\u0000${input.category}\u0000${messageId ?? ""}`;
   const identity = {
     sessionId: input.sessionId,
     messageId,
-    fingerprint: input.fingerprint,
+    fingerprint: scopedRetry
+      ? JSON.stringify([input.fingerprint, failedModel])
+      : input.fingerprint,
     familyKey,
   };
   let duplicate = false;
@@ -1404,7 +1414,8 @@ async function handleFailureSignal(
   const chain = agentName ? (ctx.chains.get(agentName) ?? []) : [];
   // Blocklist follows agent identity: unresolved identity leaves it inactive.
   const blocked = agentName ? ctx.blocked.get(agentName) : undefined;
-  const isSubagent = await detectSubagent(input.sessionId, client, ctx.store);
+  const child =
+    isSubagent ?? (await detectSubagent(input.sessionId, client, ctx.store));
   const familyVeto = await buildFamilyVeto(
     ctx,
     client,
@@ -1419,7 +1430,7 @@ async function handleFailureSignal(
     store: ctx.store,
     config: ctx.config,
     logger: ctx.logger,
-    isSubagent,
+    isSubagent: child,
     failedModel,
     errorText: input.errorText,
     blocked,
@@ -1430,6 +1441,7 @@ async function handleFailureSignal(
       ) ?? undefined,
     familyVeto,
     replayTail: ctx.replayTail,
+    nativeRetryApproved: input.nativeRetryApproved,
     // Classified-failure dispatch is the only entrance that carries the
     // provider-reported boundary consumer: once per dedup-collapsed
     // quota_exhausted / rate_limit failure, never on a routing decision.
@@ -1442,7 +1454,7 @@ async function handleFailureSignal(
   // on the redirected (healthy) rung via preemptive skip. The same applies
   // when the chain is exhausted — nowhere left to roll means the child must
   // fail fast rather than hang.
-  if (isSubagent && (result.subagentSkipped || result.error === "exhausted")) {
+  if (child && (result.subagentSkipped || result.error === "exhausted")) {
     // The notice reaches the parent as user-role input, so it carries the
     // classified category only, never provider-supplied error text.
     await abortSubagentSession(ctx, client, input.sessionId, "failure", {
@@ -2129,6 +2141,7 @@ export function classifyV2RetryError(error: unknown): ErrorCategory | null {
  *     interrupt({resume:true}) does not re-drive a settled turn.
  *   - subagent short-circuit: the child was aborted so its parent can
  *     respawn it — veto the host retry.
+ *   - already-selected healthy V2 child: leave the host-approved retry intact.
  *   - anything else (exhausted, suppressed, duplicate, no chain): leave the
  *     host's own retry decision untouched.
  */
@@ -2196,10 +2209,20 @@ export async function handleV2RetrySignal(
     fingerprint,
     failedModel,
     errorText: bounded(errorRaw?.message, 1024) ?? undefined,
+    nativeRetryApproved:
+      failedModel !== undefined &&
+      Number.isSafeInteger(raw.attempt) &&
+      (raw.attempt as number) > 0 &&
+      isRecord(raw.decision) &&
+      raw.decision.retry === true,
+    retryAttempt:
+      Number.isSafeInteger(raw.attempt) && (raw.attempt as number) > 0
+        ? (raw.attempt as number)
+        : undefined,
   });
 
   if (!ownsRecovery) return;
-  if (result?.success && !result.subagentSkipped) {
+  if (result?.success && !result.subagentSkipped && !result.subagentKept) {
     (raw as { decision?: unknown }).decision = { retry: true, delay: 250 };
   } else if (result?.subagentSkipped) {
     (raw as { decision?: unknown }).decision = { retry: false };

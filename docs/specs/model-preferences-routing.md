@@ -182,10 +182,12 @@ Under OpenCode 2 the plugin context replaces the client argument:
   will not suppress the replay) and the chain advanced, it approves exactly
   one host retry at a short delay — the host re-drives the agent loop on the
   session's switched model, which is the V2 replay. A subagent
-  short-circuit vetoes the host retry (the parent respawns the child); every
-  other outcome leaves OpenCode's retry policy standing. The attempt number
-  joins the failure fingerprint so consecutive host retries classify as
-  distinct failures.
+  short-circuit vetoes the host retry for the parent handoff. If a rate-limited
+  request reached an old model after a different admissible model was selected,
+  OMR keeps the child and leaves the host-approved retry unchanged. Other
+  outcomes leave OpenCode's retry policy standing. Structured V2 subagent
+  rate-limit retries distinguish the failed model and attempt while
+  deduplicating repeated delivery of the same attempt.
 - `ctx.event.subscribe` maps V2 `session.text.delta` to TTFT clear and handles
   cleanup (`session.deleted`). V2 events are not fed into the failure
   pipeline — a second entrance would bypass failure dedup and duplicate

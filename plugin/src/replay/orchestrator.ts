@@ -128,6 +128,8 @@ export interface AttemptFallbackArgs {
   // Host-specific replay tail (see ReplayTail). Undefined → the V1
   // abort → wait → prompt sequence runs.
   replayTail?: ReplayTail;
+  // Only a V2 retry already approved by the host can continue this child.
+  nativeRetryApproved?: boolean;
   // Error text carried by the failing signal (bounded provider message plus
   // responseBody, or the session.status retry text). For quota_exhausted /
   // rate_limit failures whose provider-cache lookup yields no boundary, a
@@ -313,6 +315,27 @@ function commitFallbackSuccess(
 }
 
 /**
+ * A successful V2 selection records the selected model in lastServedModel.
+ * That records host selection, not proof of a wire dispatch.
+ */
+function servingAnotherHealthyModel(
+  args: AttemptFallbackArgs,
+  next: ModelKey | null,
+): boolean {
+  const state = args.store.sessions.get(args.sessionId);
+  const failed = args.failedModel ?? null;
+  const serving = state.currentModel;
+  if (
+    failed === null ||
+    serving === null ||
+    serving === failed ||
+    state.lastServedModel !== serving
+  )
+    return false;
+  return serving === next;
+}
+
+/**
  * attemptFallback executes the abort→wait→prompt sequence. Returns
  * structured ReplayResult — never throws. All error paths log + release
  * the lock + return success:false with an error message.
@@ -444,7 +467,7 @@ export async function attemptFallback(
       // unresolved); see the successPayload note below.
       logger.warn("fallback.exhausted", {
         sessionId,
-        from: current,
+        from: args.isSubagent ? cooldownTarget : current,
         depth: state.fallbackDepth,
         maxDepth: config.maxDepth,
         chain,
@@ -459,10 +482,37 @@ export async function attemptFallback(
     // orphaned work. Marking the model unhealthy with the category-aware
     // cooldown ensures the parent's replacement spawn hits preemptive
     // redirect on chat.message and starts cleanly on the fallback model.
+    //
+    // V2 can keep a child when the host approved its retry and has already
+    // selected a different, admissible model. The failed request may still
+    // have reached the old model; leave the host retry decision unchanged.
+    if (
+      args.isSubagent &&
+      args.nativeRetryApproved &&
+      reason === "rate_limit" &&
+      servingAnotherHealthyModel(args, next)
+    ) {
+      logger.info("fallback.subagent_kept", {
+        sessionId,
+        serving: state.currentModel,
+        failedModel: cooldownTarget,
+        reason,
+        cooldownMs,
+      });
+      return {
+        success: true,
+        fallbackModel: next,
+        fromModel: cooldownTarget,
+        subagentKept: true,
+        cooldownTarget,
+        cooldownMs,
+      };
+    }
     if (args.isSubagent) {
       logger.info("fallback.subagent_skip", {
         sessionId,
-        from: current,
+        from: cooldownTarget,
+        failedModel: cooldownTarget,
         reason,
         cooldownMs,
         nextHealthy: next,
