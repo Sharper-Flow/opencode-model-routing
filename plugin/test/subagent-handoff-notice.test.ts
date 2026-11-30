@@ -494,9 +494,8 @@ test("V2 relaunch keeps the helper when the failure came from a model it was alr
     ]);
     calls.length = 0;
 
-    // The in-flight request still reached the primary (the AL-236 gap), so the
-    // retry hook names it as the failed model although the session is on the
-    // healthy fallback.
+    // A request prepared before the switch still reached the primary; the
+    // retry hook names it despite the session's healthy fallback selection.
     const retry = {
       sessionID: "child",
       agent: "scout",
@@ -510,6 +509,31 @@ test("V2 relaunch keeps the helper when the failure came from a model it was alr
     expect(retry.decision).toEqual({ retry: true, delay: 1000 });
     expect(calls.filter((call) => call.method === "interrupt")).toEqual([]);
     expect(calls.filter((call) => call.method === "synthetic")).toEqual([]);
+  } finally {
+    cleanup?.();
+  }
+});
+
+test("V2 child collapses repeated non-rate-limit failures without an event agent", async () => {
+  const { session, calls, hooks } = v2Fixture();
+  const cleanup = await setupV2Plugin({
+    session,
+    options: {
+      agents: { scout: { fallback_models: ["a/one"] } },
+    },
+  });
+  try {
+    const event = {
+      sessionID: "child",
+      model: { providerID: "a", id: "one" },
+      error: { type: "APIError", status: 500, message: "server error" },
+      attempt: 1,
+      decision: { retry: true, delay: 1000 },
+    };
+    await hooks.get("retry")?.(event);
+    await hooks.get("retry")?.({ ...event, attempt: 2 });
+    expect(calls.filter((call) => call.method === "synthetic")).toHaveLength(1);
+    expect(calls.filter((call) => call.method === "interrupt")).toHaveLength(1);
   } finally {
     cleanup?.();
   }

@@ -418,8 +418,8 @@ jq --arg path "$PKG_PATH" --arg probe "$PROBE_DIR" \
 # ---------------------------------------------------------------------------
 # sandbox_run sets the isolated environment (--clearenv + --setenv).
 #
-# Two verification runs, one fixture, per the official V2 agents contract
-# (https://opencode.ai/v2/docs/agents/) and OMR's subagent short-circuit:
+# Verification runs share one fixture, following the V2 agents contract
+# (https://opencode.ai/v2/docs/agents/):
 #
 #   Run A (subagent): the parent (default primary agent) runs on the
 #   top-level default model parentp/p3 — healthy, on its own /parent path.
@@ -427,14 +427,22 @@ jq --arg path "$PKG_PATH" --arg probe "$PROBE_DIR" \
 #   override agents.reviewer.model (failp/m1): a SUBAGENT uses its
 #   configured model. No --model, no --agent. A /fail request in run A's
 #   delta is direct proof the override is live-honored. OMR's subagent
-#   short-circuit then aborts the child for the parent handback (subagents
-#   never replay in place), so run A must show NO /ok traffic.
+#   short-circuit then aborts the child for the parent handback, so run A
+#   must show NO /ok traffic.
+#
+#   Relaunch and effect: when a healthy fallback is already selected, the
+#   host may retry the same child in place. OMR does not replay the child.
+#   The effect run also verifies that a completed tool effect remains once
+#   and its result reaches the retry.
 #
 #   Run B (primary): --model fail500p/m500 --agent reviewer anchors the head via
 #   the CLI flag — the documented PRIMARY semantic (the session keeps its
 #   selected model; the agent field does not change it). This is the run
 #   where the in-place advance happens: /fail500 → advance → one
 #   /ok replay, no duplicate.
+#
+#   Run C (primary): a stalled request is interrupted and the next model is
+#   selected for a later turn.
 #
 # A prewarm run activates the provider before the asserted runs, so a
 # first-request activation failure cannot race the fixture. The sandbox has

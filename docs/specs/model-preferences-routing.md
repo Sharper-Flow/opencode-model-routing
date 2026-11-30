@@ -186,8 +186,8 @@ Under OpenCode 2 the plugin context replaces the client argument:
   request reached an old model after a different admissible model was selected,
   OMR keeps the child and leaves the host-approved retry unchanged. Other
   outcomes leave OpenCode's retry policy standing. Structured V2 subagent
-  retries distinguish the failed model and attempt while deduplicating repeated
-  delivery of the same attempt.
+  rate-limit retries distinguish the failed model and attempt while
+  deduplicating repeated delivery of the same attempt.
 - `ctx.event.subscribe` maps V2 `session.text.delta` to TTFT clear and handles
   cleanup (`session.deleted`). V2 events are not fed into the failure
   pipeline — a second entrance would bypass failure dedup and duplicate

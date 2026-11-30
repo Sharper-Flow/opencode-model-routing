@@ -1323,20 +1323,18 @@ async function handleFailureSignal(
     attributedAgent ??= attributed.agent;
   }
 
-  // Family correlation uses session+category rather than the mutable
-  // currentModel (attemptFallback advances currentModel before the
-  // terminal error/message update can arrive; including it would defeat
-  // the retry-status → terminal-error correlation validated in design
-  // review). The attributed call's assistant message id joins the key so
-  // the model-less copy of one call cannot swallow the identity-carrying
-  // copy of a DIFFERENT call — copies of the same call (host retries
-  // included) still dedup to a single dispatch.
+  // Correlate failure copies by session, category, and available message ID.
+  // A V2 subagent rate limit with structured model and attempt collapses
+  // duplicate deliveries of that pair, but permits distinct attempts or models.
   const isSubagent =
     input.source === "v2_retry"
       ? await detectSubagent(input.sessionId, client, ctx.store)
       : undefined;
   const scopedRetry =
-    isSubagent && input.failedModel && input.retryAttempt !== undefined;
+    isSubagent &&
+    input.category === "rate_limit" &&
+    input.failedModel &&
+    input.retryAttempt !== undefined;
   const familyKey = scopedRetry
     ? JSON.stringify([
         input.sessionId,
