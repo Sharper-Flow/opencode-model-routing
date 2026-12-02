@@ -188,7 +188,9 @@ Under OpenCode 2 the plugin context replaces the client argument:
   outcomes leave OpenCode's retry policy standing. Structured V2 subagent
   rate-limit retries distinguish the failed model and attempt while
   deduplicating repeated delivery of the same attempt.
-- `ctx.event.subscribe` maps V2 `session.text.delta` to TTFT clear and handles
+- `ctx.event.subscribe` maps V2 `session.text.delta`, `session.reasoning.delta`,
+  `session.tool.input.started`, `session.tool.called`, and
+  `session.step.first-token` to TTFT clear and handles
   cleanup (`session.deleted`). V2 events are not fed into the failure
   pipeline — a second entrance would bypass failure dedup and duplicate
   replay.

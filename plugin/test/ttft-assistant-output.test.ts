@@ -417,6 +417,35 @@ describe("V2 TTFT clear — assistant-generated stream events", () => {
     });
   }
 
+  test("hidden thinking clears on the host first-token signal", async () => {
+    const { fixture, cleanup, clear, clearedSinceArm } = await armedV2();
+    try {
+      await fixture.push(v2("session.step.started", {}));
+      await fixture.push(v2("session.step.first-token", {}));
+      await fixture.push(v2("session.reasoning.started", {}));
+      await fixture.push(v2("session.reasoning.ended", { text: "" }));
+      expect(clearedSinceArm()).toBe(1);
+    } finally {
+      await fixture.push(v2("session.text.delta", { delta: "done" }));
+      clear.mockRestore();
+      cleanup?.();
+    }
+  });
+
+  test("another session's first token does not clear the armed timer", async () => {
+    const { fixture, cleanup, clear, clearedSinceArm } = await armedV2();
+    try {
+      await fixture.push(
+        v2("session.step.first-token", { sessionID: "other-session" }),
+      );
+      expect(clearedSinceArm()).toBe(0);
+    } finally {
+      await fixture.push(v2("session.text.delta", { delta: "done" }));
+      clear.mockRestore();
+      cleanup?.();
+    }
+  });
+
   const inert: Array<[string, unknown]> = [
     [
       "step start",
@@ -425,6 +454,7 @@ describe("V2 TTFT clear — assistant-generated stream events", () => {
         model: { providerID: "a", id: "one" },
       }),
     ],
+    ["reasoning start", v2("session.reasoning.started", {})],
     ["empty reasoning delta", v2("session.reasoning.delta", { delta: "" })],
     ["retry scheduled", v2("session.retry.scheduled", { attempt: 2 })],
   ];
