@@ -9,13 +9,14 @@
 // deliberate selection.
 
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLogger } from "../src/logging/logger.ts";
 import {
   createPluginContext,
   handleChatMessage,
+  handleEvent,
 } from "../src/plugin-internal.ts";
 import { attemptFallback } from "../src/replay/orchestrator.ts";
 import { applyResumeReturn } from "../src/preemptive.ts";
@@ -45,7 +46,10 @@ function tempStoreDir(): string {
 
 // Production-shaped context whose routing marker store points at a temp
 // file: createPluginContext wiring, with only the persisted store swapped.
-function ctxWithMarkers(markerFile: string): {
+function ctxWithMarkers(
+  markerFile: string,
+  intentFile?: string,
+): {
   ctx: ReturnType<typeof createPluginContext>;
   store: FallbackStore;
 } {
@@ -54,6 +58,9 @@ function ctxWithMarkers(markerFile: string): {
     () => Date.now(),
     undefined,
     new RoutingMarkerStore(markerFile, { logger: silentLogger }),
+    intentFile
+      ? new RoutingMarkerStore(intentFile, { logger: silentLogger })
+      : undefined,
   );
   ctx.store = store;
   ctx.chains.set("scout", chain);
@@ -72,6 +79,235 @@ function output(providerID: string, modelID: string) {
 }
 
 const chain: ModelKey[] = ["a/one", "b/two", "c/three"];
+
+describe("manual intent persistence", () => {
+  test("manual selections persist separately and deletion clears intent", async () => {
+    const dir = tempStoreDir();
+    const routingPath = join(dir, "routing.json");
+    const intentPath = join(dir, "intent.json");
+    const { ctx, store } = ctxWithMarkers(routingPath, intentPath);
+    const client = new MockClient({ messages: [userMsg()] });
+    const input = { sessionID: "manual", agent: "scout" };
+    await handleChatMessage(ctx, client, input, output("a", "one"));
+    await handleChatMessage(ctx, client, input, output("c", "three"));
+    await store.intent!.flush();
+    expect(store.intent!.readMarker("manual")).toMatchObject({
+      served: "c/three",
+      original: "c/three",
+    });
+    await store.health.cooldown("b/two", 60_000);
+    const deferred = output("b", "two");
+    await handleChatMessage(ctx, client, input, deferred);
+    expect(deferred.message.model).toEqual({ providerID: "a", modelID: "one" });
+    await store.intent!.flush();
+    await store.routing!.flush();
+    expect(store.intent!.readMarker("manual")).toMatchObject({
+      served: "a/one",
+      original: "b/two",
+    });
+    expect(store.routing!.readMarker("manual")).toMatchObject({
+      served: "a/one",
+      original: "b/two",
+    });
+    const file = JSON.parse(readFileSync(routingPath, "utf8"));
+    expect(Object.keys(file.entries.manual).sort()).toEqual([
+      "at",
+      "original",
+      "served",
+    ]);
+    expect(
+      new RoutingMarkerStore(routingPath).readMarker("manual"),
+    ).not.toBeNull();
+    await handleEvent(ctx, client, {
+      type: "session.deleted",
+      properties: { sessionID: "manual" },
+    });
+    await store.intent!.flush();
+    expect(store.intent!.readMarker("manual")).toBeNull();
+    ctx.ttft.clear("manual");
+  });
+
+  test("restart during cooldown restores manual intent on a later live turn", async () => {
+    const dir = tempStoreDir();
+    const routingPath = join(dir, "routing.json");
+    const intentPath = join(dir, "intent.json");
+    const routing = new RoutingMarkerStore(routingPath);
+    const intent = new RoutingMarkerStore(intentPath);
+    await routing.writeMarker("resume", "b/two", "a/one");
+    await intent.writeMarker("resume", "b/two", "a/one");
+    const { ctx, store } = ctxWithMarkers(routingPath, intentPath);
+    const events: string[] = [];
+    ctx.logger = createLogger({
+      minLevel: "info",
+      write: (line) => events.push(line),
+    });
+    await store.health.cooldown("a/one", 60_000);
+    const client = new MockClient({ messages: [userMsg()] });
+    const input = { sessionID: "resume", agent: "scout" };
+    const first = output("b", "two");
+    await handleChatMessage(ctx, client, input, first);
+    expect(first.message.model.providerID).toBe("b");
+    expect(store.sessions.get("resume").intendedModel).toBe("a/one");
+    store.health.set("a/one", { state: "healthy", cooldownUntil: 0 });
+    const second = output("b", "two");
+    await handleChatMessage(ctx, client, input, second);
+    expect(second.message.model).toEqual({ providerID: "a", modelID: "one" });
+    expect(events.map((line) => JSON.parse(line))).toContainEqual(
+      expect.objectContaining({
+        event: "fallback.recovered",
+        from: "b/two",
+        to: "a/one",
+        via: "live",
+      }),
+    );
+    ctx.ttft.clear("resume");
+    await store.intent!.flush();
+    await store.routing!.flush();
+  });
+
+  test("restart restores admissible in-chain and out-of-chain manual picks", async () => {
+    for (const [pick, via] of [
+      ["a/one", "resume"],
+      ["x/outside", "live"],
+    ] as const) {
+      const dir = tempStoreDir();
+      const routingPath = join(dir, "routing.json");
+      const intentPath = join(dir, "intent.json");
+      await new RoutingMarkerStore(routingPath).writeMarker(
+        "resume",
+        "b/two",
+        pick,
+      );
+      await new RoutingMarkerStore(intentPath).writeMarker(
+        "resume",
+        "b/two",
+        pick,
+      );
+      const { ctx, store } = ctxWithMarkers(routingPath, intentPath);
+      const events: string[] = [];
+      ctx.logger = createLogger({
+        minLevel: "info",
+        write: (line) => events.push(line),
+      });
+      const out = output("b", "two");
+      await handleChatMessage(
+        ctx,
+        new MockClient(),
+        { sessionID: "resume", agent: "scout" },
+        out,
+      );
+      expect(
+        `${out.message.model.providerID}/${out.message.model.modelID}`,
+      ).toBe(pick);
+      expect(events.map((line) => JSON.parse(line))).toContainEqual(
+        expect.objectContaining({ event: "fallback.recovered", via }),
+      );
+      ctx.ttft.clear("resume");
+      await store.intent!.flush();
+      await store.routing!.flush();
+    }
+  });
+
+  test("mismatched and absent intent never seed a return", async () => {
+    for (const mismatch of [true, false]) {
+      const dir = tempStoreDir();
+      const routingPath = join(dir, "routing.json");
+      const intentPath = join(dir, "intent.json");
+      await new RoutingMarkerStore(routingPath).writeMarker(
+        "resume",
+        "b/two",
+        "a/one",
+      );
+      if (mismatch)
+        await new RoutingMarkerStore(intentPath).writeMarker(
+          "resume",
+          "c/three",
+          "a/one",
+        );
+      const { ctx, store } = ctxWithMarkers(routingPath, intentPath);
+      await store.health.cooldown("a/one", 60_000);
+      const input = { sessionID: "resume", agent: "scout" };
+      await handleChatMessage(ctx, new MockClient(), input, output("b", "two"));
+      expect(store.sessions.get("resume").intendedModel).toBeNull();
+      store.health.set("a/one", { state: "healthy", cooldownUntil: 0 });
+      const later = output("b", "two");
+      await handleChatMessage(ctx, new MockClient(), input, later);
+      expect(later.message.model.providerID).toBe("b");
+      ctx.ttft.clear("resume");
+      await store.routing!.flush();
+    }
+  });
+
+  test("a selection changed across restart retires the stale intent", async () => {
+    const dir = tempStoreDir();
+    const routingPath = join(dir, "routing.json");
+    const intentPath = join(dir, "intent.json");
+    await new RoutingMarkerStore(intentPath).writeMarker(
+      "resume",
+      "b/two",
+      "a/one",
+    );
+    const input = { sessionID: "resume", agent: "scout" };
+    const first = ctxWithMarkers(routingPath, intentPath);
+    await handleChatMessage(
+      first.ctx,
+      new MockClient(),
+      input,
+      output("c", "three"),
+    );
+    first.ctx.ttft.clear("resume");
+    await first.store.intent!.flush();
+    await first.store.routing!.flush();
+    expect(new RoutingMarkerStore(intentPath).readMarker("resume")).toBeNull();
+
+    await new RoutingMarkerStore(routingPath).writeMarker(
+      "resume",
+      "b/two",
+      "b/two",
+    );
+    const second = ctxWithMarkers(routingPath, intentPath);
+    const later = output("b", "two");
+    await handleChatMessage(second.ctx, new MockClient(), input, later);
+    expect(later.message.model).toEqual({ providerID: "b", modelID: "two" });
+    second.ctx.ttft.clear("resume");
+    await second.store.routing!.flush();
+  });
+
+  test("replay-tail success persists intent only when present", async () => {
+    for (const manual of [true, false]) {
+      const dir = tempStoreDir();
+      const intent = new RoutingMarkerStore(join(dir, "intent.json"));
+      const store = new FallbackStore(
+        () => Date.now(),
+        undefined,
+        undefined,
+        intent,
+      );
+      const state = store.sessions.get("replay");
+      state.currentModel = "a/one";
+      state.originalModel = "a/one";
+      state.intendedModel = manual ? "a/one" : null;
+      const result = await attemptFallback({
+        sessionId: "replay",
+        reason: "rate_limit",
+        chain,
+        client: new MockClient(),
+        store,
+        config: defaultConfig,
+        logger: silentLogger,
+        replayTail: async () => {},
+      });
+      expect(result.success).toBe(true);
+      await intent.flush();
+      if (manual)
+        expect(intent.readMarker("replay")).toMatchObject({
+          served: "b/two",
+          original: "a/one",
+        });
+      else expect(intent.readMarker("replay")).toBeNull();
+    }
+  });
+});
 
 // ---------------------------------------------------------------------------
 // The end-state chain: a fallback-served turn, a restart, a resumed turn.

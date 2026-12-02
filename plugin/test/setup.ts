@@ -39,6 +39,9 @@ process.env.OPENCODE_MODEL_ROUTING_COOLDOWN = "/dev/null/omr-test-isolation";
 // Unwritable path → every write fails → no marker state crosses tests.
 process.env.OPENCODE_MODEL_ROUTING_SESSION_ROUTING =
   "/dev/null/omr-test-isolation";
+// The session-intent store shares the marker protocol and needs the same guard.
+process.env.OPENCODE_MODEL_ROUTING_SESSION_INTENT =
+  "/dev/null/omr-test-isolation";
 
 // Same isolation principle for the Claude Max availability snapshot. Unset,
 // it falls back to the REAL ~/.config/opencode-claude-max/availability.json,

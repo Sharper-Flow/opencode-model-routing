@@ -241,6 +241,7 @@ sandbox_run() {
 		--setenv OMR_LOG_FILE "$FIXTURE/omr.log" \
 		--setenv OPENCODE_MODEL_ROUTING_COOLDOWN "$FIXTURE/cooldown.json" \
 		--setenv OPENCODE_MODEL_ROUTING_SESSION_ROUTING "$FIXTURE/session-routing.json" \
+		--setenv OPENCODE_MODEL_ROUTING_SESSION_INTENT "$FIXTURE/session-intent.json" \
 		--setenv OPENCODE_CLAUDE_MAX_AVAILABILITY "$FIXTURE/no-such-snapshot.json" \
 		--setenv OMR_PROBE_EVENTS "$FIXTURE/events.jsonl" \
 		--setenv OMR_EFFECT_MARKER "$FIXTURE/effect-marker" \

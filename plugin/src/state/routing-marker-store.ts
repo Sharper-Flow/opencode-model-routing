@@ -85,6 +85,20 @@ export function getRoutingMarkerPath(
   return expandHome(raw) ?? DEFAULT_ROUTING_MARKER_PATH;
 }
 
+export function getSessionIntentPath(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const fallback = path.join(
+    os.homedir(),
+    ".local",
+    "share",
+    "opencode-model-routing",
+    "session-intent.json",
+  );
+  const raw = env.OPENCODE_MODEL_ROUTING_SESSION_INTENT;
+  return raw ? (expandHome(raw) ?? fallback) : fallback;
+}
+
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }

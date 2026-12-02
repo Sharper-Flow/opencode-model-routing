@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { loadFallbackChains } from "../src/config/loader.ts";
 import { createLogger } from "../src/logging/logger.ts";
-import { createPluginHooks } from "../src/plugin-internal.ts";
-import { applyPreemptiveSkip } from "../src/preemptive.ts";
+import {
+  createPluginContext,
+  createPluginHooks,
+  handleChatMessage,
+} from "../src/plugin-internal.ts";
+import { applyLiveReturn, applyPreemptiveSkip } from "../src/preemptive.ts";
 import { attemptFallback } from "../src/replay/orchestrator.ts";
 import { resolveFallbackModel } from "../src/resolution/fallback-resolver.ts";
 import { ModelHealthMap } from "../src/state/model-health.ts";
@@ -17,6 +21,265 @@ const logger = createLogger({ minLevel: "error", write: () => {} });
 const options = { agents: { build: { fallback_models: [opus] } } };
 
 describe("configured priority ladder", () => {
+  test("a cooled manual pick is recorded before redirect", async () => {
+    const store = new FallbackStore();
+    const state = store.sessions.get("deferred");
+    state.currentModel = sol;
+    state.originalModel = sol;
+    await store.health.cooldown(opus, 5000);
+    const output = {
+      message: {
+        model: { providerID: "anthropic", modelID: "claude-opus-5-5" },
+      },
+    };
+    const events: string[] = [];
+    const observed = createLogger({
+      minLevel: "info",
+      write: (line) => events.push(line),
+    });
+    applyPreemptiveSkip(
+      { sessionId: "deferred", agentName: "build", output },
+      store,
+      new Map([["build", [sol, opus]]]),
+      defaultConfig,
+      observed,
+    );
+    expect(state.intendedModel).toBe(opus);
+    expect(state.originalModel).toBe(opus);
+    expect(output.message.model.providerID).toBe("openai");
+    expect(events.map((line) => JSON.parse(line))).toContainEqual(
+      expect.objectContaining({
+        event: "manual_model_change.deferred_by_cooldown",
+        sessionId: "deferred",
+        agent: "build",
+        model: opus,
+      }),
+    );
+  });
+
+  test("cooled arrivals do not record intent for fresh, repeated, locked, blocked or exhausted routing", async () => {
+    for (const kind of [
+      "fresh",
+      "repeated",
+      "locked",
+      "blocked",
+      "exhausted",
+    ]) {
+      const store = new FallbackStore();
+      const state = store.sessions.get(kind);
+      if (kind !== "fresh") state.currentModel = sol;
+      if (kind === "repeated") state.intendedModel = opus;
+      if (kind === "locked") store.acquireLock(kind);
+      await store.health.cooldown(opus, 5000);
+      if (kind === "exhausted") await store.health.cooldown(sol, 5000);
+      const events: string[] = [];
+      const observed = createLogger({
+        minLevel: "info",
+        write: (line) => events.push(line),
+      });
+      const output = {
+        message: {
+          model: { providerID: "anthropic", modelID: "claude-opus-5-5" },
+        },
+      };
+      applyPreemptiveSkip(
+        { sessionId: kind, agentName: "build", output },
+        store,
+        new Map([["build", [sol, opus]]]),
+        defaultConfig,
+        observed,
+        kind === "blocked" ? new Map([["build", new Set([opus])]]) : undefined,
+      );
+      expect(state.intendedModel).toBe(kind === "repeated" ? opus : null);
+      expect(state.originalModel).toBeNull();
+      expect(events.join("\n")).not.toContain(
+        "manual_model_change.deferred_by_cooldown",
+      );
+    }
+  });
+
+  test("live return respects cooldown, blocklist, family and in-flight vetoes", async () => {
+    let now = 1000;
+    const store = new FallbackStore(() => now);
+    const state = store.sessions.get("guards");
+    state.currentModel = sol;
+    state.intendedModel = opus;
+    const output = {
+      message: { model: { providerID: "openai", modelID: "gpt-6.1-sol" } },
+    };
+    const input = { sessionId: "guards", agentName: "build", output };
+    await store.health.cooldown(opus, 5000);
+    expect(applyLiveReturn(input, store, logger)).toBe(false);
+    now += 5001;
+    expect(
+      applyLiveReturn(
+        input,
+        store,
+        logger,
+        new Map([["build", new Set([opus])]]),
+      ),
+    ).toBe(false);
+    expect(
+      applyLiveReturn(input, store, logger, undefined, (key) => key === opus),
+    ).toBe(false);
+    expect(
+      applyLiveReturn(
+        {
+          ...input,
+          snapshot: {
+            schema: "opencode-claude-max/availability@1",
+            version: 1,
+            generated_at: new Date().toISOString(),
+            state: "unavailable",
+            accounts: { configured: 1, enabled: 1, usable: 0 },
+            retry_at: 12345,
+            marker: "CLAUDE_MAX_UNAVAILABLE",
+          },
+        },
+        store,
+        logger,
+      ),
+    ).toBe(false);
+    store.acquireLock("guards");
+    expect(applyLiveReturn(input, store, logger)).toBe(false);
+    store.releaseLock("guards");
+    const events: string[] = [];
+    const observed = createLogger({
+      minLevel: "info",
+      write: (line) => events.push(line),
+    });
+    expect(applyLiveReturn(input, store, observed)).toBe(true);
+    expect(output.message.model).toEqual({
+      providerID: "anthropic",
+      modelID: "claude-opus-5-5",
+    });
+    expect(events.map((line) => JSON.parse(line))).toContainEqual(
+      expect.objectContaining({
+        event: "fallback.recovered",
+        sessionId: "guards",
+        agent: "build",
+        from: sol,
+        to: opus,
+        via: "live",
+      }),
+    );
+  });
+
+  test("a deferred manual pick returns on a later live turn", async () => {
+    let now = 1000;
+    const ctx = createPluginContext({ logger });
+    ctx.store = new FallbackStore(() => now);
+    ctx.chains.set("build", [sol, opus]);
+    const client = new MockClient();
+    const input = { sessionID: "live", agent: "build" };
+    await handleChatMessage(ctx, client, input, {
+      message: { model: { providerID: "openai", modelID: "gpt-6.1-sol" } },
+    });
+    await ctx.store.health.cooldown(opus, 5000);
+    await handleChatMessage(ctx, client, input, {
+      message: {
+        model: { providerID: "anthropic", modelID: "claude-opus-5-5" },
+      },
+    });
+    now += 5001;
+    const resumed = {
+      message: { model: { providerID: "openai", modelID: "gpt-6.1-sol" } },
+    };
+    await handleChatMessage(ctx, client, input, resumed);
+    expect(resumed.message.model).toEqual({
+      providerID: "anthropic",
+      modelID: "claude-opus-5-5",
+    });
+    ctx.ttft.clear("live");
+  });
+
+  test("a repeat of the last served model after a rejected switch is not a pick", async () => {
+    for (const cooled of [true, false]) {
+      let now = 1000;
+      const ctx = createPluginContext({ logger });
+      ctx.store = new FallbackStore(() => now);
+      ctx.chains.set("build", [sol, opus]);
+      const client = new MockClient();
+      const input = { sessionID: "rejected", agent: "build" };
+      const primary = () => ({
+        message: { model: { providerID: "openai", modelID: "gpt-6.1-sol" } },
+      });
+      let rejectSwitch = true;
+      const applyRedirect = async () => {
+        if (rejectSwitch) throw new Error("switch rejected");
+      };
+      await handleChatMessage(ctx, client, input, primary(), applyRedirect);
+      await ctx.store.health.cooldown(sol, 5000);
+      await handleChatMessage(ctx, client, input, primary(), applyRedirect);
+      if (!cooled) now += 5001;
+      rejectSwitch = false;
+      await handleChatMessage(ctx, client, input, primary(), applyRedirect);
+      expect(ctx.store.sessions.get("rejected").intendedModel).toBeNull();
+      if (!cooled) {
+        await attemptFallback({
+          sessionId: "rejected",
+          reason: "rate_limit",
+          chain: [sol, opus],
+          client,
+          store: ctx.store,
+          config: defaultConfig,
+          logger,
+          replayTail: async () => {},
+        });
+      }
+      now += 3_600_000;
+      const later = {
+        message: {
+          model: { providerID: "anthropic", modelID: "claude-opus-5-5" },
+        },
+      };
+      await handleChatMessage(ctx, client, input, later, applyRedirect);
+      expect(later.message.model).toEqual({
+        providerID: "anthropic",
+        modelID: "claude-opus-5-5",
+      });
+      ctx.ttft.clear("rejected");
+    }
+  });
+
+  test("an out-of-chain pick returns live unless a healthy manual pick supersedes it", async () => {
+    for (const supersede of [false, true]) {
+      const ctx = createPluginContext({ logger });
+      ctx.store = new FallbackStore();
+      ctx.chains.set("build", [sol, opus]);
+      const client = new MockClient();
+      const input = { sessionID: "outside", agent: "build" };
+      await handleChatMessage(ctx, client, input, {
+        message: { model: { providerID: "openai", modelID: "gpt-6.1-sol" } },
+      });
+      await ctx.store.health.cooldown(third, 60_000);
+      await handleChatMessage(ctx, client, input, {
+        message: { model: { providerID: "other", modelID: "third" } },
+      });
+      if (supersede) {
+        await handleChatMessage(ctx, client, input, {
+          message: {
+            model: { providerID: "anthropic", modelID: "claude-opus-5-5" },
+          },
+        });
+      }
+      ctx.store.health.set(third, { state: "healthy", cooldownUntil: 0 });
+      const later = {
+        message: {
+          model: supersede
+            ? { providerID: "anthropic", modelID: "claude-opus-5-5" }
+            : { providerID: "openai", modelID: "gpt-6.1-sol" },
+        },
+      };
+      await handleChatMessage(ctx, client, input, later);
+      expect(later.message.model).toEqual(
+        supersede
+          ? { providerID: "anthropic", modelID: "claude-opus-5-5" }
+          : { providerID: "other", modelID: "third" },
+      );
+      ctx.ttft.clear("outside");
+    }
+  });
   test("loads the primary before fallbacks without requiring it in options", () => {
     const { chains } = loadFallbackChains(
       { agent: { build: { model: sol } } },
