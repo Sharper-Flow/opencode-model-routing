@@ -121,7 +121,8 @@ For agents with nonempty fallback lists, the configured primary and ordered
 fallbacks form one deduplicated priority ladder. After cooling the attributed
 failed model, recovery selects the highest eligible rung and excludes that
 failed model. Preemptive routing uses the same eligibility policy, while healthy
-manual selections and empty fallback lists remain unchanged.
+manual selections and empty fallback lists remain unchanged. A manual pick in
+cooldown is recorded as the intended model and deferred until admissible.
 
 A fallback-served turn persists the fallback model on the session's last user
 message, and the OpenCode TUI re-imports that message's model whenever the
@@ -149,6 +150,18 @@ fail-open, TTL-pruned, cooperatively locked atomic writes):
   the arriving selection stands and the marker keeps naming the original, so a
   later resume can still return. A mismatched marker (deliberate selection,
   `--model` launch honored by the host) also stands.
+- A separate `~/.local/share/opencode-model-routing/session-intent.json` uses
+  the same protocol and stores `{served, original}` for sessions with a manual
+  intended model. The intent stays out of the routing marker because plugin
+  processes reject a marker file with unknown keys. A fresh session state
+  seeds the intent only when `served` matches the arrival and clears a
+  mismatched entry, so a selection made across restart stands.
+  The first subsequent turn on the session's current model returns to that
+  intent once cooldown, blocklist, availability and family vetoes permit it.
+  A new healthy selection supersedes it. The resume return keeps its chain
+  guard; a manual pick outside the chain returns through the live path,
+  including on or after restart. Under OpenCode 2, `switchModel` applies the
+  return to requests after the hook, as with every redirect.
 
 The TypeScript runtime targets the OpenCode plugin server API, which passes a
 main `@opencode-ai/sdk` client in `PluginInput.client`.

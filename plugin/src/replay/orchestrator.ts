@@ -296,12 +296,15 @@ export function parseModelKey(key: ModelKey): {
  * deliberate selection and return the session to its original.
  * The write is fail-open: a lost marker costs one resumed turn on the
  * fallback rung, never a wrong redirect.
+ * An intended model is also persisted as {served: next, original: intended}
+ * to the intent store under the same fail-open contract.
  */
 function commitFallbackSuccess(
   state: SessionState,
   next: ModelKey,
   current: ModelKey | null,
   routing?: FallbackStore["routing"],
+  intent?: FallbackStore["intent"],
   sessionId?: string,
 ): void {
   state.currentModel = next;
@@ -312,6 +315,8 @@ function commitFallbackSuccess(
   if (routing && sessionId) {
     void routing.writeMarker(sessionId, next, state.originalModel ?? next);
   }
+  if (intent && sessionId && state.intendedModel)
+    void intent.writeMarker(sessionId, next, state.intendedModel);
 }
 
 /**
@@ -552,7 +557,14 @@ export async function attemptFallback(
         });
         return { success: false, error: "replay failed" };
       }
-      commitFallbackSuccess(state, next, current, store.routing, sessionId);
+      commitFallbackSuccess(
+        state,
+        next,
+        current,
+        store.routing,
+        store.intent,
+        sessionId,
+      );
       logger.info("fallback.success", {
         sessionId,
         from: current,
@@ -642,7 +654,14 @@ export async function attemptFallback(
     }
 
     // Success — update session state (shared with the replay-tail path).
-    commitFallbackSuccess(state, next, current, store.routing, sessionId);
+    commitFallbackSuccess(
+      state,
+      next,
+      current,
+      store.routing,
+      store.intent,
+      sessionId,
+    );
 
     // `agent` is a correlation dimension, not an anomaly marker, so it is
     // ALWAYS present — `?? null` normalizes the `undefined` that agentName

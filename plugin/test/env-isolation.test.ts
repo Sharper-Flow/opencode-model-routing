@@ -31,6 +31,12 @@ describe("test environment isolation", () => {
     );
   });
 
+  test("session intent store points at the unwritable isolation sentinel", () => {
+    expect(process.env.OPENCODE_MODEL_ROUTING_SESSION_INTENT).toBe(
+      "/dev/null/omr-test-isolation",
+    );
+  });
+
   test("a default logger writes nothing to disk under the preload", () => {
     // Exercises the real default `write` path — the one the leaking test hit
     // via pluginModule.server(). Warn reaches the default console sink; a

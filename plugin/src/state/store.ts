@@ -26,6 +26,7 @@ export class FallbackStore {
   // before — the resume return simply has no marker to consult. Production
   // wires a RoutingMarkerStore from createPluginContext.
   readonly routing?: RoutingMarkerStore;
+  readonly intent?: RoutingMarkerStore;
   private inFlight = new Set<string>();
   private now: NowFn;
 
@@ -33,12 +34,14 @@ export class FallbackStore {
     now: NowFn = () => Date.now(),
     cooldownStore?: CooldownStoreLike,
     routing?: RoutingMarkerStore,
+    intent?: RoutingMarkerStore,
   ) {
     this.now = now;
     this.health = new ModelHealthMap(now, cooldownStore);
     this.failures = new FailureDeduplicator({ now });
     this.sessions = new SessionsAccessor(this.now);
     this.routing = routing;
+    this.intent = intent;
   }
 
   // acquireLock returns true if the session was not already in flight (and

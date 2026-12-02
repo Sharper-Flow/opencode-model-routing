@@ -34,7 +34,11 @@ import {
   type SessionErrorLike,
 } from "./detection/classifier.ts";
 import { createLogger, type Logger } from "./logging/logger.ts";
-import { applyPreemptiveSkip, applyResumeReturn } from "./preemptive.ts";
+import {
+  applyLiveReturn,
+  applyPreemptiveSkip,
+  applyResumeReturn,
+} from "./preemptive.ts";
 import {
   attemptFallback,
   type OrchestratorClient,
@@ -48,6 +52,7 @@ import { InFlightCallTracker } from "./state/call-tracker.ts";
 import { CooldownStore, getCooldownPath } from "./state/cooldown-store.ts";
 import {
   getRoutingMarkerPath,
+  getSessionIntentPath,
   type RoutingMarkerEntry,
   RoutingMarkerStore,
 } from "./state/routing-marker-store.ts";
@@ -344,6 +349,7 @@ export function createPluginContext(
       () => Date.now(),
       new CooldownStore(getCooldownPath(), { logger }),
       new RoutingMarkerStore(getRoutingMarkerPath(), { logger }),
+      new RoutingMarkerStore(getSessionIntentPath(), { logger }),
     ),
     ttft: new TtftRegistry(),
     ttftPending: new Set(),
@@ -637,6 +643,16 @@ export async function handleChatMessage(
           state.originalModel = freshMarker.original;
         }
       }
+      // An intent entry whose served model differs from the arrival predates a
+      // selection made while no process held the session; clear it so a later
+      // restart cannot seed it over that selection.
+      const intentStore = ctx.store.intent;
+      const intent = intentStore?.readMarker(sessionId);
+      if (intent?.served === state.currentModel) {
+        state.intendedModel = intent.original;
+      } else if (intent && intentStore) {
+        void intentStore.clearMarker(sessionId);
+      }
     }
   }
 
@@ -685,6 +701,16 @@ export async function handleChatMessage(
       },
       ctx.store,
       ctx.chains,
+      ctx.logger,
+      ctx.blocked,
+      familyVeto,
+    );
+  }
+
+  if (hookModelKey) {
+    applyLiveReturn(
+      { sessionId, agentName, output, snapshot, fallbackOnClaudeDegraded },
+      ctx.store,
       ctx.logger,
       ctx.blocked,
       familyVeto,
@@ -751,6 +777,13 @@ export async function handleChatMessage(
           sessionId,
           state.lastServedModel,
           state.originalModel,
+        );
+      }
+      if (state.intendedModel && ctx.store.intent) {
+        void ctx.store.intent.writeMarker(
+          sessionId,
+          state.lastServedModel,
+          state.intendedModel,
         );
       }
     }
@@ -1735,6 +1768,9 @@ export async function handleEvent(
         // out immediately instead of at the TTL prune. Fail-open.
         if (ctx.store.routing) {
           void ctx.store.routing.clearMarker(sessionId);
+        }
+        if (ctx.store.intent) {
+          void ctx.store.intent.clearMarker(sessionId);
         }
       }
       return;

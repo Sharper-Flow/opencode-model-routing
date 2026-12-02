@@ -467,6 +467,51 @@ describe("V2 configured primary at routing boundaries", () => {
 });
 
 describe("V2 context hook — preemptive redirect via switchModel", () => {
+  test("a cooled manual pick switches to a rung then returns when healthy", async () => {
+    const fixture = createMockV2Host({
+      agents: { general: { fallback_models: CHAIN } },
+    });
+    const ctx = createPluginContext({ logger: silentLogger });
+    ctx.chains.set("general", CHAIN);
+    const client = createV2OrchestratorClient(fixture.mock.session);
+    const context = (providerID: string, id: string) => ({
+      sessionID: "manual",
+      agent: "general",
+      model: { providerID, id },
+    });
+    await handleV2Context(
+      ctx,
+      client,
+      fixture.mock.session,
+      context("openai", "gpt-5.2"),
+    );
+    await ctx.store.health.cooldown("anthropic/claude-opus-4-1", 60_000);
+    await handleV2Context(
+      ctx,
+      client,
+      fixture.mock.session,
+      context("anthropic", "claude-opus-4-1"),
+    );
+    ctx.store.health.set("anthropic/claude-opus-4-1", {
+      state: "healthy",
+      cooldownUntil: 0,
+    });
+    await handleV2Context(
+      ctx,
+      client,
+      fixture.mock.session,
+      context("openai", "gpt-5.2"),
+    );
+    expect(fixture.mock.callsTo("session.switchModel")).toEqual([
+      { sessionID: "manual", model: { providerID: "openai", id: "gpt-5.2" } },
+      {
+        sessionID: "manual",
+        model: { providerID: "anthropic", id: "claude-opus-4-1" },
+      },
+    ]);
+    ctx.ttft.clear("manual");
+  });
+
   test("cooled current model redirects to the first healthy chain entry", async () => {
     const fixture = createMockV2Host({
       agents: { general: { fallback_models: CHAIN } },

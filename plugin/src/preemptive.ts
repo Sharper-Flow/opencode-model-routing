@@ -119,6 +119,57 @@ export function applyResumeReturn(
   return true;
 }
 
+export function applyLiveReturn(
+  input: PreemptiveInput,
+  store: FallbackStore,
+  logger: Logger,
+  blocked?: ReadonlyMap<string, ReadonlySet<ModelKey>>,
+  familyVeto?: (key: ModelKey) => boolean,
+): boolean {
+  const current = input.output.message.model;
+  if (!current || !input.agentName) return false;
+  const key = `${current.providerID}/${current.modelID}` as ModelKey;
+  const state = store.sessions.get(input.sessionId);
+  const intended = state.intendedModel;
+  if (
+    !intended ||
+    intended === key ||
+    state.currentModel !== key ||
+    store.isInFlight(input.sessionId) ||
+    !isModelAdmissible(
+      intended,
+      store.health,
+      blocked?.get(input.agentName),
+      claudeUnavailableVeto(
+        input.snapshot ?? null,
+        input.fallbackOnClaudeDegraded,
+      ) ?? undefined,
+      familyVeto,
+    )
+  )
+    return false;
+  const parsed = intended.split("/");
+  if (parsed.length < 2) return false;
+  input.output.message.model = {
+    providerID: parsed[0]!,
+    modelID: parsed.slice(1).join("/"),
+  };
+  state.currentModel = intended;
+  state.originalModel = intended;
+  state.fallbackDepth = 0;
+  state.lastFallbackAt = 0;
+  state.recoveryNotifiedForModel = null;
+  state.fallbackActiveNotifiedKey = null;
+  logger.info("fallback.recovered", {
+    sessionId: input.sessionId,
+    agent: input.agentName,
+    from: key,
+    to: intended,
+    via: "live",
+  });
+  return true;
+}
+
 export function applyPreemptiveSkip(
   input: PreemptiveInput,
   store: FallbackStore,
@@ -273,6 +324,9 @@ export function applyPreemptiveSkip(
       if (store.isInFlight(input.sessionId)) return;
       state.currentModel = key;
       state.originalModel = key;
+      // An arrival equal to the last dispatched model repeats the host's
+      // selection (a rejected switch, a subagent re-prompt), not a user pick.
+      if (state.lastServedModel !== key) state.intendedModel = key;
       state.fallbackDepth = 0;
       state.lastFallbackAt = 0;
       state.recoveryNotifiedForModel = null;
@@ -310,5 +364,23 @@ export function applyPreemptiveSkip(
     return;
   }
 
+  const state = store.sessions.get(input.sessionId);
+  if (
+    state.currentModel &&
+    state.currentModel !== key &&
+    state.intendedModel !== key &&
+    state.lastServedModel !== key &&
+    !store.isInFlight(input.sessionId)
+  ) {
+    state.intendedModel = key;
+    state.originalModel = key;
+    state.fallbackDepth = 0;
+    state.lastFallbackAt = 0;
+    logger.info("manual_model_change.deferred_by_cooldown", {
+      sessionId: input.sessionId,
+      agent: input.agentName,
+      model: key,
+    });
+  }
   redirect(next, "cooldown");
 }

@@ -10,6 +10,8 @@ export interface SessionState {
   // The model that started this session — used for recovery detection
   // (when the original recovers from cooldown).
   originalModel: ModelKey | null;
+  // User-selected model to restore when admissible.
+  intendedModel: ModelKey | null;
   // The model currently in use after fallback.
   currentModel: ModelKey | null;
   // The model that last had a request dispatched for this session: set from
@@ -55,6 +57,7 @@ export interface SessionState {
 export function newSessionState(): SessionState {
   return {
     originalModel: null,
+    intendedModel: null,
     currentModel: null,
     lastServedModel: null,
     agentName: null,

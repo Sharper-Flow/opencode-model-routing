@@ -55,8 +55,9 @@ Recovery details:
 - **Priority ladder**: for agents with a nonempty fallback list, the configured
   primary followed by ordered fallbacks forms one deduplicated ladder. Recovery
   cools the failed model before scanning from the top and excludes it explicitly.
-  A manually selected lower rung can recover to the primary; a healthy manual
-  selection stays unchanged. Empty fallback lists do not enable routing.
+  A healthy manual selection stays unchanged. A manual pick in cooldown is
+  deferred and recorded as the intended model; the first later turn after it
+  becomes admissible returns to it. Empty fallback lists do not enable routing.
 - **Context preservation** (default on): work the failing model already
   completed mid-turn is summarised and prepended to the re-prompt, so the next
   model continues instead of restarting from the bare user message.
@@ -85,11 +86,15 @@ Recovery details:
   turn and consults it on the first message a restarted process sees: when
   the arriving model is exactly the served fallback of a different,
   still-admissible original on the agent's chain, the resumed turn serves on
-  the original again (one `fallback.recovered` event). While the original is
-  still cooling, blocked, vetoed, or no longer on the chain, the fallback rung
-  keeps serving and the marker retains the original for a later resume. A
-  model you selected yourself is recorded with `original === served`, so a
-  deliberate selection is never "returned" from.
+  the original again (one `fallback.recovered` event). A sibling file,
+  `~/.local/share/opencode-model-routing/session-intent.json`, uses the same
+  owner-only, fail-open, locked and TTL-pruned protocol to retain a manually
+  selected intended model across restart; a restarted session that arrives on
+  a different model drops it. Cooldown, blocklist, family and availability
+  vetoes gate every return. A manual pick outside the chain returns through
+  the live path on the first admissible turn, including after restart; the
+  resume path requires chain membership. OpenCode 2 applies each return to requests after
+  the hook that issued the switch, as with every redirect.
 - **Fail-soft**: when every alternative is blocked or cooling, the plugin logs
   `preemptive.no_allowed_model` and leaves the selection unchanged rather than
   killing the session.
