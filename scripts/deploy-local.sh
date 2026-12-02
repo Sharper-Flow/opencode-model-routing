@@ -3,6 +3,7 @@
 #
 # Deploys the runtime OpenCode model-routing plugin to a stable local-share
 # location and validates that OpenCode is configured to load that deployed copy.
+# Never builds the plugin; refuses a stale runtime bundle.
 #
 # Runtime model:
 #   dev checkout:        ~/dev/opencode-model-routing/plugin
@@ -249,6 +250,25 @@ verify_runtime_bundle() {
 		echo "    ✗ runtime types missing: $SOURCE_PLUGIN_PATH/$RUNTIME_TYPES" >&2
 		echo "      Run: cd $SOURCE_PLUGIN_PATH && bun run build" >&2
 		return 1
+	fi
+	local bundle input path
+	local -a inputs=()
+	[ ! -d "$SOURCE_PLUGIN_PATH/src" ] || inputs+=("$SOURCE_PLUGIN_PATH/src")
+	for path in "$SOURCE_PLUGIN_PATH/tsconfig.json" "$SOURCE_PLUGIN_PATH/tsup.config.ts"; do
+		[ ! -f "$path" ] || inputs+=("$path")
+	done
+	if [ "${#inputs[@]}" -gt 0 ]; then
+		for bundle in "$SOURCE_PLUGIN_PATH/$RUNTIME_ENTRY" "$SOURCE_PLUGIN_PATH/$RUNTIME_TYPES"; do
+			if ! input="$(find -H "${inputs[@]}" -type f -newer "$bundle" -print -quit)"; then
+				echo "    ✗ could not check runtime bundle inputs" >&2
+				return 1
+			fi
+			if [ -n "$input" ]; then
+				echo "    ✗ stale runtime bundle: $bundle (newer input: $input)" >&2
+				echo "      Run: make build-plugin (from $REPO_ROOT), or make deploy-local to build and deploy in one step" >&2
+				return 1
+			fi
+		done
 	fi
 	(
 		cd "$SOURCE_PLUGIN_PATH"

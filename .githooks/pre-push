@@ -1,5 +1,6 @@
 #!/bin/sh
 # Pre-push hook: build and run tests before allowing push.
+# Rebuild and redeploy the plugin through `make deploy-local`, which builds first.
 # Installed by `make install-hooks` (NOT by `make install`).
 set -eu
 
@@ -10,4 +11,4 @@ echo "omr: pre-push build and test..."
 make build && make test
 
 echo "omr: deploying local runtime plugin..."
-./scripts/deploy-local.sh --fix
+make deploy-local
