@@ -9,6 +9,7 @@ import {
   readdirSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -88,6 +89,14 @@ function fixture(withShim = true) {
   writeFileSync(join(source, "NOTICE"), "fixture notice\n");
   writeFileSync(join(source, "bun.lock"), "fixture lock\n");
   writeFileSync(join(source, "src/private.ts"), "not deployed\n");
+  writeFileSync(join(source, "tsconfig.json"), "{}\n");
+  writeFileSync(join(source, "tsup.config.ts"), "export default {};\n");
+  const inputTime = new Date(Date.now() - 120_000);
+  const bundleTime = new Date(Date.now() - 60_000);
+  for (const file of ["src/private.ts", "tsconfig.json", "tsup.config.ts"])
+    utimesSync(join(source, file), inputTime, inputTime);
+  for (const file of ["dist/index.js", "dist/index.d.ts"])
+    utimesSync(join(source, file), bundleTime, bundleTime);
   if (withShim)
     writeFileSync(
       join(source, "index.js"),
@@ -138,9 +147,15 @@ function deploy(
   f: ReturnType<typeof fixture>,
   installMode = "success",
   budget = "1",
+  dryRun = false,
 ) {
   return Bun.spawnSync(
-    ["bash", join(f.root, "repo/scripts/deploy-local.sh"), "--fix"],
+    [
+      "bash",
+      join(f.root, "repo/scripts/deploy-local.sh"),
+      "--fix",
+      ...(dryRun ? ["--dry-run"] : []),
+    ],
     {
       cwd: f.root,
       env: {
@@ -162,6 +177,51 @@ function deploy(
     },
   );
 }
+
+for (const input of ["src/private.ts", "tsconfig.json", "tsup.config.ts"]) {
+  for (const dryRun of [false, true]) {
+    test(`refuses stale ${input} on ${dryRun ? "dry-run" : "deploy"} without writes`, () => {
+      const f = fixture();
+      expect(deploy(f).exitCode).toBe(0);
+      const previous = readFileSync(join(f.deployed, "dist/index.js"));
+      writeFileSync(join(f.root, "install.log"), "");
+      const inputPath = join(f.source, input);
+      const newer = new Date();
+      utimesSync(inputPath, newer, newer);
+      const result = deploy(f, "success", "1", dryRun);
+      const stderr = new TextDecoder().decode(result.stderr);
+      const stdout = new TextDecoder().decode(result.stdout);
+      expect(result.exitCode).not.toBe(0);
+      expect(stderr).toContain("stale runtime bundle");
+      expect(stderr).toContain(join(f.source, "dist/index.js"));
+      expect(stderr).toContain(inputPath);
+      expect(stdout).not.toContain("✓ deployed plugin");
+      expect(stdout).not.toContain("==> Done");
+      expect(readFileSync(join(f.deployed, "dist/index.js"))).toEqual(previous);
+      expect(readFileSync(join(f.root, "install.log"), "utf8")).toBe("");
+      expect(readdirSync(join(f.root, "runtime"))).toEqual(["plugin"]);
+    });
+  }
+}
+
+test("refuses when only the declaration bundle is older than an input", () => {
+  const f = fixture();
+  const older = new Date(Date.now() - 180_000);
+  utimesSync(join(f.source, "dist/index.d.ts"), older, older);
+  const result = deploy(f);
+  expect(result.exitCode).not.toBe(0);
+  expect(new TextDecoder().decode(result.stderr)).toContain(
+    join(f.source, "dist/index.d.ts"),
+  );
+});
+
+test("missing input directories and optional configs do not prevent deployment", () => {
+  const f = fixture();
+  rmSync(join(f.source, "src"), { recursive: true });
+  rmSync(join(f.source, "tsconfig.json"));
+  rmSync(join(f.source, "tsup.config.ts"));
+  expect(deploy(f).exitCode).toBe(0);
+});
 
 test("Ctrl-C to the caller group promptly stops install and preserves the runtime", async () => {
   const f = fixture();

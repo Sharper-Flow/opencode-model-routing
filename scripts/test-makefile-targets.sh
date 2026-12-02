@@ -63,8 +63,8 @@ if [ -d "$legacy_cmd_dir" ]; then
 fi
 ok "retired compatibility build target and source are absent"
 
-# 2. The .githooks/pre-push template must run build+test and deploy-local,
-#    not install.
+# 2. The pre-push template must run build+test, then the build-first
+#    deploy-local target, without installing or invoking the script directly.
 hook_path=".githooks/pre-push"
 [ -f "$hook_path" ] || fail "$hook_path not found"
 if grep -qE '^[[:space:]]*make[[:space:]]+install[[:space:]]*$' "$hook_path"; then
@@ -73,10 +73,13 @@ fi
 if ! grep -qE 'make[[:space:]]+build[[:space:]]*&&[[:space:]]*make[[:space:]]+test' "$hook_path"; then
 	fail "$hook_path does not run 'make build && make test'"
 fi
-if ! grep -q 'scripts/deploy-local.sh' "$hook_path"; then
-	fail "$hook_path does not run scripts/deploy-local.sh"
+if ! grep -qE '^[[:space:]]*make[[:space:]]+deploy-local[[:space:]]*$' "$hook_path"; then
+	fail "$hook_path does not run 'make deploy-local'"
 fi
-ok ".githooks/pre-push runs make build && make test, then deploy-local"
+if grep -q 'scripts/deploy-local.sh' "$hook_path"; then
+	fail "$hook_path invokes scripts/deploy-local.sh directly"
+fi
+ok ".githooks/pre-push runs make build && make test, then make deploy-local"
 
 # 3. `make install-hooks` target still exists for explicit opt-in.
 hooks_dryrun="$(make -n install-hooks 2>&1)"

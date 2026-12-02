@@ -152,7 +152,7 @@ Each OpenCode target is shown as a routing stack. Key bindings:
 | `q` / `esc`   | Quit                                              |
 
 `make install` never touches `.git/hooks/`. To enable the optional pre-push
-hook that runs `make build && make test` and redeploys the plugin on each
+hook that runs `make build && make test`, then `make deploy-local` on each
 push, run:
 
 ```sh
@@ -170,7 +170,9 @@ make build-plugin  # installs deps (frozen lockfile), typechecks, and builds plu
 make deploy-local  # deploys bundled runtime to ~/.local/share/opencode-model-routing/plugin
 ```
 
-`make deploy-local` verifies the bundle before writing the local-share copy.
+`make deploy-local` builds the plugin first, then verifies the bundle before
+writing the local-share copy. The deploy script never builds; it refuses a
+bundle older than `plugin/src` or the build config and names the stale path.
 Restart OpenCode after deploy; running sessions keep the plugin code loaded at
 startup. Set `OMR_LOCAL_DEPLOY_ROOT` to override the default local deploy
 root.
