@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { loadFallbackChains } from "../src/config/loader.ts";
 import { createLogger } from "../src/logging/logger.ts";
 import {
+  applyLoadedChains,
   createPluginContext,
   createPluginHooks,
   handleChatMessage,
@@ -10,6 +14,7 @@ import { applyLiveReturn, applyPreemptiveSkip } from "../src/preemptive.ts";
 import { attemptFallback } from "../src/replay/orchestrator.ts";
 import { resolveFallbackModel } from "../src/resolution/fallback-resolver.ts";
 import { ModelHealthMap } from "../src/state/model-health.ts";
+import { RoutingMarkerStore } from "../src/state/routing-marker-store.ts";
 import { FallbackStore } from "../src/state/store.ts";
 import { defaultConfig, type ModelKey } from "../src/types.ts";
 import { MockClient } from "./helpers/mock-client.ts";
@@ -21,6 +26,135 @@ const logger = createLogger({ minLevel: "error", write: () => {} });
 const options = { agents: { build: { fallback_models: [opus] } } };
 
 describe("configured priority ladder", () => {
+  for (const { name, primary, retained } of [
+    { name: "configured", primary: sol, retained: true },
+    { name: "already the fallback head", primary: opus, retained: true },
+    { name: "absent", primary: undefined, retained: false },
+    { name: "invalid", primary: "not-a-model", retained: false },
+  ]) {
+    test(`V1 ${name} primary controls fresh preference retention`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "omr-v1-primary-"));
+      try {
+        const routing = new RoutingMarkerStore(join(dir, "routing.json"));
+        const intent = new RoutingMarkerStore(join(dir, "intent.json"));
+        const ctx = createPluginContext({ logger });
+        ctx.store = new FallbackStore(Date.now, undefined, routing, intent);
+        applyLoadedChains(
+          ctx,
+          loadFallbackChains(
+            { agent: { build: { model: primary } } },
+            logger,
+            options,
+          ),
+        );
+        const selected = {
+          message: { model: { providerID: "other", modelID: "third" } },
+        };
+        await handleChatMessage(
+          ctx,
+          new MockClient({ sessionInfo: { id: name } }),
+          { sessionID: name, agent: "build" },
+          selected,
+        );
+        expect(selected.message.model).toEqual({
+          providerID: "other",
+          modelID: "third",
+        });
+        await intent.flush();
+        if (retained) {
+          expect(intent.readMarker(name)).toMatchObject({
+            served: third,
+            original: third,
+          });
+        } else {
+          expect(intent.readMarker(name)).toBeNull();
+        }
+        ctx.ttft.clear(name);
+        await routing.flush();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test("a fresh off-ladder pick returns after its own failure", async () => {
+    let now = 1000;
+    const ctx = createPluginContext({ logger });
+    const dir = mkdtempSync(join(tmpdir(), "omr-fresh-pick-"));
+    const routing = new RoutingMarkerStore(join(dir, "routing.json"));
+    const intent = new RoutingMarkerStore(join(dir, "intent.json"));
+    ctx.store = new FallbackStore(() => now, undefined, routing, intent);
+    ctx.chains.set("build", [sol, opus]);
+    ctx.primaryAgents.add("build");
+    const client = new MockClient({ sessionInfo: { id: "reactive-pick" } });
+    const input = { sessionID: "reactive-pick", agent: "build" };
+    await handleChatMessage(ctx, client, input, {
+      message: { model: { providerID: "other", modelID: "third" } },
+    });
+    const result = await attemptFallback({
+      sessionId: "reactive-pick",
+      reason: "unknown",
+      failedModel: third,
+      chain: [sol, opus],
+      client,
+      store: ctx.store,
+      config: { ...defaultConfig, cooldownMs: 5000, dedupWindowMs: 0 },
+      logger,
+      replayTail: async () => {},
+    });
+    expect(result.fallbackModel).toBe(sol);
+    now += 5001;
+    const later = {
+      message: { model: { providerID: "openai", modelID: "gpt-6.1-sol" } },
+    };
+    await handleChatMessage(ctx, client, input, later);
+    expect(later.message.model).toEqual({
+      providerID: "other",
+      modelID: "third",
+    });
+    ctx.ttft.clear("reactive-pick");
+    await routing.flush();
+    await intent.flush();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a fresh off-ladder pick returns after another session cools it", async () => {
+    let now = 1000;
+    const ctx = createPluginContext({ logger });
+    const dir = mkdtempSync(join(tmpdir(), "omr-shared-pick-"));
+    const routing = new RoutingMarkerStore(join(dir, "routing.json"));
+    const intent = new RoutingMarkerStore(join(dir, "intent.json"));
+    ctx.store = new FallbackStore(() => now, undefined, routing, intent);
+    ctx.chains.set("build", [sol, opus]);
+    ctx.primaryAgents.add("build");
+    const client = new MockClient({ sessionInfo: { id: "live-off-ladder" } });
+    const input = { sessionID: "live-off-ladder", agent: "build" };
+    const picked = () => ({
+      message: { model: { providerID: "other", modelID: "third" } },
+    });
+    await handleChatMessage(ctx, client, input, picked());
+    await ctx.store.health.cooldown(third, 5000);
+    const redirected = picked();
+    await handleChatMessage(ctx, client, input, redirected);
+    expect(redirected.message.model).toEqual({
+      providerID: "openai",
+      modelID: "gpt-6.1-sol",
+    });
+    now += 5001;
+    const later = {
+      message: { model: { ...redirected.message.model } },
+    };
+    await handleChatMessage(ctx, client, input, later);
+    expect(later.message.model).toEqual({
+      providerID: "other",
+      modelID: "third",
+    });
+    ctx.ttft.clear("live-off-ladder");
+    await routing.flush();
+    await intent.flush();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   test("a cooled manual pick is recorded before redirect", async () => {
     const store = new FallbackStore();
     const state = store.sessions.get("deferred");

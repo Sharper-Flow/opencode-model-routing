@@ -64,6 +64,7 @@ function ctxWithMarkers(
   );
   ctx.store = store;
   ctx.chains.set("scout", chain);
+  ctx.primaryAgents.add("scout");
   return { ctx, store };
 }
 
@@ -81,6 +82,148 @@ function output(providerID: string, modelID: string) {
 const chain: ModelKey[] = ["a/one", "b/two", "c/three"];
 
 describe("manual intent persistence", () => {
+  test("a replay without a known original can persist an equal routing marker", async () => {
+    const dir = tempStoreDir();
+    const routing = new RoutingMarkerStore(join(dir, "routing.json"));
+    const store = new FallbackStore(() => Date.now(), undefined, routing);
+    const switched: ModelKey[] = [];
+    const result = await attemptFallback({
+      sessionId: "unknown-original",
+      reason: "unknown",
+      failedModel: "other/failed",
+      chain,
+      client: new MockClient(),
+      store,
+      config: defaultConfig,
+      logger: silentLogger,
+      replayTail: async ({ next }) => {
+        switched.push(next);
+      },
+    });
+    expect(result.success).toBe(true);
+    expect(switched).toEqual(["a/one"]);
+    await routing.flush();
+    expect(routing.readMarker("unknown-original")).toMatchObject({
+      served: "a/one",
+      original: "a/one",
+    });
+  });
+
+  test("a root pick preemptively redirected returns after process restart", async () => {
+    const dir = tempStoreDir();
+    const routingPath = join(dir, "routing.json");
+    const intentPath = join(dir, "intent.json");
+    const first = ctxWithMarkers(routingPath, intentPath);
+    const input = { sessionID: "root-pick", agent: "scout" };
+    const client = new MockClient({ sessionInfo: { id: "root-pick" } });
+    await handleChatMessage(
+      first.ctx,
+      client,
+      input,
+      output("other", "picked"),
+    );
+    await first.store.intent!.flush();
+    expect(first.store.intent!.readMarker("root-pick")).toMatchObject({
+      served: "other/picked",
+      original: "other/picked",
+    });
+    await first.store.health.cooldown("other/picked", 60_000);
+    const initial = output("other", "picked");
+    await handleChatMessage(first.ctx, client, input, initial);
+    expect(initial.message.model).toEqual({ providerID: "a", modelID: "one" });
+    await first.store.routing!.flush();
+    await first.store.intent!.flush();
+    first.ctx.ttft.clear("root-pick");
+    const second = ctxWithMarkers(routingPath, intentPath);
+    const later = output("a", "one");
+    await handleChatMessage(second.ctx, client, input, later);
+    expect(later.message.model).toEqual({
+      providerID: "other",
+      modelID: "picked",
+    });
+    second.ctx.ttft.clear("root-pick");
+    await second.store.routing!.flush();
+    await second.store.intent!.flush();
+  });
+
+  test("fresh initialization refuses equal markers, in-chain models, and children", async () => {
+    for (const kind of [
+      "equal",
+      "in-chain",
+      "child",
+      "unknown",
+      "unknown-primary",
+    ] as const) {
+      const dir = tempStoreDir();
+      const routingPath = join(dir, "routing.json");
+      const intentPath = join(dir, "intent.json");
+      if (kind === "equal") {
+        await new RoutingMarkerStore(routingPath).writeMarker(
+          kind,
+          "other/picked",
+          "other/picked",
+        );
+      }
+      const { ctx, store } = ctxWithMarkers(routingPath, intentPath);
+      if (kind === "unknown-primary") ctx.primaryAgents.clear();
+      const client = new MockClient(
+        kind === "child"
+          ? { sessionInfo: { id: kind, parentID: "parent" } }
+          : kind === "unknown"
+            ? { getError: new Error("unavailable") }
+            : { sessionInfo: { id: kind } },
+      );
+      await handleChatMessage(
+        ctx,
+        client,
+        { sessionID: kind, agent: "scout" },
+        kind === "in-chain" ? output("b", "two") : output("other", "picked"),
+      );
+      await store.intent!.flush();
+      expect(store.intent!.readMarker(kind)).toBeNull();
+      ctx.ttft.clear(kind);
+      await store.routing!.flush();
+    }
+  });
+
+  test("a first-turn cooldown redirect records the host model only after acceptance", async () => {
+    for (const reject of [false, true]) {
+      const dir = tempStoreDir();
+      const { ctx, store } = ctxWithMarkers(
+        join(dir, "routing.json"),
+        join(dir, "intent.json"),
+      );
+      const client = new MockClient({ sessionInfo: { id: "root" } });
+      await store.health.cooldown("other/picked", 60_000);
+      const first = output("other", "picked");
+      await handleChatMessage(
+        ctx,
+        client,
+        { sessionID: "root", agent: "scout" },
+        first,
+        async () => {
+          if (reject) throw new Error("switch rejected");
+        },
+      );
+      expect(first.message.model).toEqual(
+        reject
+          ? { providerID: "other", modelID: "picked" }
+          : { providerID: "a", modelID: "one" },
+      );
+      await store.intent!.flush();
+      if (reject) {
+        expect(store.intent!.readMarker("root")).toBeNull();
+      } else {
+        expect(store.intent!.readMarker("root")).toMatchObject({
+          served: "a/one",
+          original: "other/picked",
+        });
+      }
+      ctx.ttft.clear("root");
+      await store.routing!.flush();
+    }
+  });
+
   test("manual selections persist separately and deletion clears intent", async () => {
     const dir = tempStoreDir();
     const routingPath = join(dir, "routing.json");

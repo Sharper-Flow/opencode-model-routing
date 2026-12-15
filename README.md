@@ -93,8 +93,15 @@ Recovery details:
   a different model drops it. Cooldown, blocklist, family and availability
   vetoes gate every return. A manual pick outside the chain returns through
   the live path on the first admissible turn, including after restart; the
-  resume path requires chain membership. OpenCode 2 applies each return to requests after
-  the hook that issued the switch, as with every redirect.
+  resume path requires chain membership. On the first observed root-session
+  turn, an off-ladder host model is retained when no routing marker or intent
+  exists. If retained state expired or is unreadable and the ladder changed,
+  this retains the current host model without guessing an older selection.
+  Equal legacy markers, an unknown configured primary, and unverified or child
+  identities do not establish that preference. The initial model is not retained
+  when blocked, rejected by a family veto, or redirected by provider-availability
+  preflight. OpenCode 2 applies each return to requests after the hook that
+  issued the switch, as with every redirect.
 - **Fail-soft**: when every alternative is blocked or cooling, the plugin logs
   `preemptive.no_allowed_model` and leaves the selection unchanged rather than
   killing the session.
