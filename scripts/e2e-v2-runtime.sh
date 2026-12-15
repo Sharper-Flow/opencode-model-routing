@@ -17,12 +17,15 @@
 # The rest of the filesystem is read-only inside the sandbox.
 #
 # Environment:
-#   OMR_V2_BIN  path to an opencode v2.3.2 binary; when unset or empty the
+#   OMR_V2_BIN  path to the requested OpenCode binary; when unset or empty the
 #               script installs @opencode/cli @ OMR_V2_VERSION into the
 #               fixture (requires network; lifecycle scripts are disabled).
 #               Every binary invocation — the version check
 #               and each run — executes inside bwrap with the stub provider
 #               started in the same sandbox; there is no unsandboxed path.
+#
+#   OMR_V2_ROOT_RESUME=1  run only the 2.4.1 root-session resume scenario;
+#                         requires OMR_V2_BIN.
 #
 # Usage: ./scripts/e2e-v2-runtime.sh
 set -euo pipefail
@@ -54,6 +57,14 @@ trap cleanup EXIT
 # ---------------------------------------------------------------------------
 V2_BIN="${OMR_V2_BIN:-}"
 OMR_V2_VERSION=2.3.2
+case "${OMR_V2_ROOT_RESUME:-0}" in
+	0) ;;
+	1)
+		[ -n "$V2_BIN" ] || fail "OMR_V2_ROOT_RESUME=1 requires OMR_V2_BIN for OpenCode 2.4.1"
+		OMR_V2_VERSION=2.4.1
+		;;
+	*) fail "OMR_V2_ROOT_RESUME must be 0 or 1" ;;
+esac
 command -v bwrap >/dev/null || fail "bwrap is required to isolate OpenCode 2"
 if [ -z "$V2_BIN" ]; then
 	case "$(uname -m)" in
@@ -413,6 +424,87 @@ jq --arg path "$PKG_PATH" --arg probe "$PROBE_DIR" \
 	"$CFG_DIR/opencode.json" >"$CFG_TMP" &&
 	mv "$CFG_TMP" "$CFG_DIR/opencode.json" ||
 	fail "failed to point the OMR entry at the installed package"
+
+# Opt-in structural acceptance check at the provider-request boundary. Each
+# standalone invocation restarts the private server while retaining fixture
+# state and the root session database.
+if [ "${OMR_V2_ROOT_RESUME:-0}" = "1" ]; then
+	jq --argjson i "$omr_idx" \
+		'.model = "okp/m2" | .agents.reviewer.model = "okp/m2" | .plugins[$i].options.agents.reviewer.fallback_models = ["okp/m2"] | .plugins |= map(select(. != "unrelated-other-plugin"))' \
+		"$CFG_DIR/opencode.json" >"$FIXTURE/config-root.json"
+	mv "$FIXTURE/config-root.json" "$CFG_DIR/opencode.json"
+	root_id="ses_0123456789abCdEf0123456789"
+	touch "$FIXTURE/requests.jsonl" "$FIXTURE/events.jsonl"
+
+	root_turn() {
+		local label="$1" prompt="$2"
+		shift 2
+		local request_start event_start
+		request_start=$(($(wc -l <"$FIXTURE/requests.jsonl" 2>/dev/null || echo 0) + 1))
+		event_start=$(($(wc -l <"$FIXTURE/events.jsonl" 2>/dev/null || echo 0) + 1))
+		sandbox_run run --standalone --session "$root_id" --format json "$@" "$prompt" \
+			>"$FIXTURE/root-$label.out" 2>"$FIXTURE/root-$label.err" ||
+			fail "root $label: run failed; see $FIXTURE/root-$label.err"
+		tail -n +"$request_start" "$FIXTURE/requests.jsonl" >"$FIXTURE/root-$label-requests.jsonl"
+		tail -n +"$event_start" "$FIXTURE/events.jsonl" >"$FIXTURE/root-$label-events.jsonl"
+		jq -se --arg id "$root_id" \
+			'[.[] | select(.type == "session.inbox.enqueued" and .data.sessionID == $id and .data.item.type == "user")] | length > 0' \
+			"$FIXTURE/root-$label-events.jsonl" >/dev/null ||
+			fail "root $label: no user input observed for $root_id"
+	}
+
+	root_turn initial "AL354_INITIAL_SENTINEL reply PONG" --model parentp/p3 --agent reviewer
+	jq -se '[.[] | select(.path == "/parent/chat/completions" and .model == "p3" and (.body | contains("AL354_INITIAL_SENTINEL")))] | length > 0' \
+		"$FIXTURE/root-initial-requests.jsonl" >/dev/null ||
+		fail "root initial: explicit alternate parentp/p3 was not served"
+
+	# Another session's persisted cooldown, in the real cooldown-store format.
+	now_ms=$(($(date +%s) * 1000))
+	jq -n --argjson now "$now_ms" \
+		'{schema:"opencode-model-routing/cooldown@1", version:1, entries:{"parentp/p3":{expiresAt:($now + 3600000), reason:"rate_limit", setAt:$now}}}' \
+		>"$FIXTURE/cooldown.json"
+	chmod 600 "$FIXTURE/cooldown.json"
+	served_b=0
+	for attempt in 1 2 3; do
+		root_turn "cooled-$attempt" "AL354_COOLED_${attempt} reply PONG"
+		jq -se --arg phase "AL354_COOLED_${attempt}" \
+			'[.[] | select((.body | contains("AL354_INITIAL_SENTINEL")) and (.body | contains($phase)))] | length > 0' \
+			"$FIXTURE/root-cooled-$attempt-requests.jsonl" >/dev/null ||
+			fail "root cooled-$attempt: initial session history missing"
+		if jq -se --arg phase "AL354_COOLED_${attempt}" \
+			'[.[] | select(.path == "/ok/chat/completions" and .model == "m2" and (.body | contains("AL354_INITIAL_SENTINEL")) and (.body | contains($phase)))] | length > 0' \
+			"$FIXTURE/root-cooled-$attempt-requests.jsonl" >/dev/null; then
+			served_b=1
+			break
+		fi
+	done
+	[ "$served_b" -eq 1 ] || fail "root cooled: temporary primary okp/m2 was not served within three turns"
+
+	# Expire only the synthetic cooldown; the next invocation starts a fresh
+	# private server with the same DB and routing/intent files.
+	jq '.entries["parentp/p3"] |= (.setAt = 1 | .expiresAt = 2)' "$FIXTURE/cooldown.json" >"$FIXTURE/cooldown-expired.json"
+	chmod 600 "$FIXTURE/cooldown-expired.json"
+	mv "$FIXTURE/cooldown-expired.json" "$FIXTURE/cooldown.json"
+	returned_a=0
+	for attempt in 1 2 3; do
+		root_turn "return-$attempt" "AL354_RETURN_${attempt} reply PONG"
+		jq -se --arg phase "AL354_RETURN_${attempt}" \
+			'[.[] | select((.body | contains("AL354_INITIAL_SENTINEL")) and (.body | contains("AL354_COOLED_")) and (.body | contains($phase)))] | length > 0' \
+			"$FIXTURE/root-return-$attempt-requests.jsonl" >/dev/null ||
+			fail "root return-$attempt: earlier session history missing"
+		if jq -se --arg phase "AL354_RETURN_${attempt}" \
+			'[.[] | select(.path == "/parent/chat/completions" and .model == "p3" and (.body | contains("AL354_INITIAL_SENTINEL")) and (.body | contains("AL354_COOLED_")) and (.body | contains($phase)))] | length > 0' \
+			"$FIXTURE/root-return-$attempt-requests.jsonl" >/dev/null; then
+			returned_a=1
+			break
+		fi
+	done
+	[ "$returned_a" -eq 1 ] || fail "root return: alternate parentp/p3 was not served after cooldown expired"
+	jq -se 'length > 0 and all(.authorization == "Bearer stub")' "$FIXTURE/requests.jsonl" >/dev/null ||
+		fail "root: provider requests must all carry Bearer stub authorization"
+	ok "root resume: alternate parentp/p3 returned after temporary okp/m2 without another selection"
+	exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # 6. Run OpenCode 2 (isolated XDG dirs, private server, fixture OMR state).
