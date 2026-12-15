@@ -162,6 +162,15 @@ fail-open, TTL-pruned, cooperatively locked atomic writes):
   guard; a manual pick outside the chain returns through the live path,
   including on or after restart. Under OpenCode 2, `switchModel` applies the
   return to requests after the hook, as with every redirect.
+- On a root session's first observed turn, an off-ladder host model becomes
+  the retained preference when neither a routing marker nor an intent exists.
+  This does not establish who selected the model. If retained state expired
+  or cannot be read and the ladder changed, the plugin retains the current
+  host model rather than guessing an older selection. An existing routing
+  marker, including an equal legacy marker, is not evidence for this rule.
+  Child sessions and sessions whose identity or configured primary cannot be
+  verified do not use it. Cooldown, blocklist, availability and family routing
+  still apply.
 
 The TypeScript runtime targets the OpenCode plugin server API, which passes a
 main `@opencode-ai/sdk` client in `PluginInput.client`.

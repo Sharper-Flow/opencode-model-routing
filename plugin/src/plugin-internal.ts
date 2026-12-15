@@ -112,6 +112,7 @@ export interface PluginContext {
   // rest of the closure state.
   calls: InFlightCallTracker;
   chains: Map<string, ModelKey[]>;
+  primaryAgents: Set<string>;
   // Per-agent blocked-model sets from plugin tuple options
   // (agents.<name>.blocked_models). Same lifecycle as `chains`: populated
   // by the Hooks.config callback, mutated in-place on re-delivery.
@@ -357,6 +358,7 @@ export function createPluginContext(
     guard: new ExhaustionGuardRegistry(),
     calls: new InFlightCallTracker(),
     chains: new Map(),
+    primaryAgents: new Set(),
     blocked: new Map(),
     families: new Map(),
     familyDisjoint: new Set(),
@@ -625,6 +627,7 @@ export async function handleChatMessage(
   // arriving model as the session's original.
   const wasFresh = !ctx.store.sessions.get(sessionId).currentModel;
   let freshMarker: RoutingMarkerEntry | null = null;
+  let freshIntent: RoutingMarkerEntry | null = null;
   if (hookModel) {
     const state = ctx.store.sessions.get(sessionId);
     if (!state.currentModel) {
@@ -648,6 +651,7 @@ export async function handleChatMessage(
       // restart cannot seed it over that selection.
       const intentStore = ctx.store.intent;
       const intent = intentStore?.readMarker(sessionId);
+      freshIntent = intent ?? null;
       if (intent?.served === state.currentModel) {
         state.intendedModel = intent.original;
       } else if (intent && intentStore) {
@@ -666,6 +670,39 @@ export async function handleChatMessage(
   }
   const agentName =
     state.agentName ?? (await resolveAgentName(sessionId, client, ctx.store));
+
+  // Missing retained state admits the current off-ladder host selection as
+  // the root session's preference; it does not identify who selected it.
+  let freshHostPreference = false;
+  const chain = agentName ? ctx.chains.get(agentName) : undefined;
+  if (
+    wasFresh &&
+    hookModelKey &&
+    ctx.store.routing &&
+    ctx.store.intent &&
+    !freshMarker &&
+    !freshIntent &&
+    !!agentName &&
+    ctx.primaryAgents.has(agentName) &&
+    chain?.length &&
+    !chain.includes(hookModelKey) &&
+    !ctx.store.isInFlight(sessionId)
+  ) {
+    try {
+      const response = await client.session.get({
+        path: { id: sessionId },
+      } as never);
+      const identity = unwrapSdkData(response);
+      freshHostPreference =
+        isRecord(identity) &&
+        identity.id === sessionId &&
+        (identity.parentID === undefined ||
+          identity.parentID === null ||
+          identity.parentID === "");
+    } catch {
+      // Unknown identity must not change child-session routing.
+    }
+  }
 
   // Family disjointness: resolve the veto once per turn, after agent
   // identity and before any selection. Undefined for every non-opted-in
@@ -727,6 +764,15 @@ export async function handleChatMessage(
     ctx.config.maxDepth,
   );
 
+  const preflightModel = output.message.model;
+  const mayRetainHostPreference =
+    freshHostPreference &&
+    !!hookModelKey &&
+    !!preflightModel &&
+    `${preflightModel.providerID}/${preflightModel.modelID}` === hookModelKey &&
+    !(agentName && ctx.blocked.get(agentName)?.has(hookModelKey)) &&
+    !familyVeto?.(hookModelKey);
+
   applyPreemptiveSkip(
     { sessionId, agentName, output, snapshot, fallbackOnClaudeDegraded },
     ctx.store,
@@ -744,10 +790,12 @@ export async function handleChatMessage(
   if (servedModel) {
     const servedKey =
       `${servedModel.providerID}/${servedModel.modelID}` as ModelKey;
+    let redirectFailed = false;
     if (applyRedirect && hookModel && servedKey !== hookModelKey) {
       try {
         await applyRedirect(hookModelKey as ModelKey, servedKey);
       } catch (err) {
+        redirectFailed = true;
         output.message.model = {
           providerID: hookModel.providerID,
           modelID: hookModel.modelID,
@@ -762,6 +810,14 @@ export async function handleChatMessage(
     }
     const finalModel = output.message.model;
     if (finalModel) {
+      if (
+        mayRetainHostPreference &&
+        !redirectFailed &&
+        !state.intendedModel &&
+        hookModelKey
+      ) {
+        state.intendedModel = hookModelKey;
+      }
       state.lastServedModel =
         `${finalModel.providerID}/${finalModel.modelID}` as ModelKey;
       // Persist the routing marker so a restarted process can tell a stale
@@ -1805,6 +1861,8 @@ export function applyLoadedChains(
 ): void {
   ctx.chains.clear();
   for (const [name, chain] of loaded.chains) ctx.chains.set(name, chain);
+  ctx.primaryAgents.clear();
+  for (const name of loaded.primaryAgents) ctx.primaryAgents.add(name);
   ctx.blocked.clear();
   for (const [name, set] of loaded.blocked) ctx.blocked.set(name, set);
   ctx.families.clear();
@@ -2492,7 +2550,15 @@ export async function setupV2Plugin(
     }
     const chains = new Map(ctx.chains);
     chains.set(agent, withConfiguredPrimary(fallbacks, primary));
-    return { ...ctx, chains };
+    const primaryAgents = new Set(ctx.primaryAgents);
+    primaryAgents.delete(agent);
+    if (
+      typeof primary === "string" &&
+      withConfiguredPrimary(fallbacks, primary)[0] === primary
+    ) {
+      primaryAgents.add(agent);
+    }
+    return { ...ctx, chains, primaryAgents };
   }
 
   await host.session.hook("context", async (event: unknown) =>

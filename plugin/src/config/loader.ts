@@ -71,6 +71,7 @@ export interface PluginOptionsShape {
 
 export interface LoaderResult {
   chains: Map<string, ModelKey[]>;
+  primaryAgents: Set<string>;
   // Per-agent blocked-model sets, keyed by agent name. Populated only from
   // plugin tuple options (no legacy path). Absent agent == empty set ==
   // blocklist inactive for that agent.
@@ -141,6 +142,7 @@ export function loadFallbackChains(
   pluginOptions?: PluginOptionsShape | unknown,
 ): LoaderResult {
   const chains = new Map<string, ModelKey[]>();
+  const primaryAgents = new Set<string>();
   const blocked = new Map<string, Set<ModelKey>>();
   const families = new Map<ModelKey, string>();
   const familyDisjoint = new Set<string>();
@@ -254,6 +256,7 @@ export function loadFallbackChains(
   if (typeof agents !== "object" || agents === null) {
     return {
       chains,
+      primaryAgents,
       blocked,
       families,
       familyDisjoint,
@@ -315,10 +318,14 @@ export function loadFallbackChains(
   }
 
   for (const [name, chain] of chains) {
+    if (validateModelKeyEntries([agents[name]?.model], 1).keys.length) {
+      primaryAgents.add(name);
+    }
     chains.set(name, withConfiguredPrimary(chain, agents[name]?.model));
   }
   return {
     chains,
+    primaryAgents,
     blocked,
     families,
     familyDisjoint,
