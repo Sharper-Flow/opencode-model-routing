@@ -479,6 +479,12 @@ if [ "${OMR_V2_ROOT_RESUME:-0}" = "1" ]; then
 		fi
 	done
 	[ "$served_b" -eq 1 ] || fail "root cooled: temporary primary okp/m2 was not served within three turns"
+	# okp/m2 is also the configured default, so the provider log alone cannot
+	# show that the cooldown caused the switch.
+	jq -se --arg id "$root_id" \
+		'[.[] | select(.event == "preemptive.redirected" and .sessionId == $id and .agent == "reviewer" and .from == "parentp/p3" and .to == "okp/m2" and .reason == "cooldown")] | length >= 1' \
+		"$FIXTURE/omr.log" >/dev/null ||
+		fail "root cooled: okp/m2 was not a cooldown redirect from parentp/p3 for $root_id"
 
 	# Expire only the synthetic cooldown; the next invocation starts a fresh
 	# private server with the same DB and routing/intent files.
