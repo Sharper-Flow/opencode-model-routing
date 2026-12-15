@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { loadFallbackChains } from "../src/config/loader.ts";
 import { createLogger } from "../src/logging/logger.ts";
 import {
+  applyLoadedChains,
   createPluginContext,
   createPluginHooks,
   handleChatMessage,
@@ -25,6 +26,57 @@ const logger = createLogger({ minLevel: "error", write: () => {} });
 const options = { agents: { build: { fallback_models: [opus] } } };
 
 describe("configured priority ladder", () => {
+  for (const { name, primary, retained } of [
+    { name: "configured", primary: sol, retained: true },
+    { name: "already the fallback head", primary: opus, retained: true },
+    { name: "absent", primary: undefined, retained: false },
+    { name: "invalid", primary: "not-a-model", retained: false },
+  ]) {
+    test(`V1 ${name} primary controls fresh preference retention`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "omr-v1-primary-"));
+      try {
+        const routing = new RoutingMarkerStore(join(dir, "routing.json"));
+        const intent = new RoutingMarkerStore(join(dir, "intent.json"));
+        const ctx = createPluginContext({ logger });
+        ctx.store = new FallbackStore(Date.now, undefined, routing, intent);
+        applyLoadedChains(
+          ctx,
+          loadFallbackChains(
+            { agent: { build: { model: primary } } },
+            logger,
+            options,
+          ),
+        );
+        const selected = {
+          message: { model: { providerID: "other", modelID: "third" } },
+        };
+        await handleChatMessage(
+          ctx,
+          new MockClient({ sessionInfo: { id: name } }),
+          { sessionID: name, agent: "build" },
+          selected,
+        );
+        expect(selected.message.model).toEqual({
+          providerID: "other",
+          modelID: "third",
+        });
+        await intent.flush();
+        if (retained) {
+          expect(intent.readMarker(name)).toMatchObject({
+            served: third,
+            original: third,
+          });
+        } else {
+          expect(intent.readMarker(name)).toBeNull();
+        }
+        ctx.ttft.clear(name);
+        await routing.flush();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
   test("a fresh off-ladder pick returns after its own failure", async () => {
     let now = 1000;
     const ctx = createPluginContext({ logger });

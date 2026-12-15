@@ -8,7 +8,7 @@
 // with no duplicate replay, the context hook applies preemptive redirects
 // via switchModel, and cleanup aborts the event subscription.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -469,6 +469,75 @@ describe("V2 configured primary at routing boundaries", () => {
 });
 
 describe("V2 context hook — preemptive redirect via switchModel", () => {
+  for (const primary of ["valid", "missing", "failed", "invalid"] as const) {
+    test(`off-ladder root preference ${primary === "valid" ? "returns" : "does not return"} after ${primary} primary lookup`, async () => {
+      const fixture = createMockV2Host({
+        agents: { general: { fallback_models: CHAIN } },
+      });
+      const host =
+        primary === "missing"
+          ? fixture.host
+          : {
+              ...fixture.host,
+              agent: {
+                get: async () => {
+                  if (primary === "failed") throw new Error("unavailable");
+                  return {
+                    location: {},
+                    data: {
+                      model:
+                        primary === "valid"
+                          ? { providerID: "anthropic", id: "claude-opus-4-1" }
+                          : { providerID: "bad provider", id: "broken" },
+                    },
+                  };
+                },
+              },
+            };
+      const now = Date.now();
+      const clock = spyOn(Date, "now").mockImplementation(() => now);
+      const cleanup = await setupV2Plugin(host);
+      try {
+        const context = fixture.mock.registeredHooks.get("context")!;
+        const retry = fixture.mock.registeredHooks.get("retry")!;
+        const picked = { providerID: "other", id: "picked" };
+        await context({ sessionID: "root", agent: "general", model: picked });
+        await retry(retryEvent({ sessionID: "root", model: picked }));
+        expect(fixture.mock.callsTo("session.switchModel")).toEqual([
+          {
+            sessionID: "root",
+            model: { providerID: "anthropic", id: "claude-opus-4-1" },
+          },
+        ]);
+        clock.mockImplementation(() => now + 24 * 60 * 60 * 1000);
+        await context({
+          sessionID: "root",
+          agent: "general",
+          model: { providerID: "anthropic", id: "claude-opus-4-1" },
+        });
+        expect(fixture.mock.callsTo("session.switchModel")).toEqual(
+          primary === "valid"
+            ? [
+                {
+                  sessionID: "root",
+                  model: { providerID: "anthropic", id: "claude-opus-4-1" },
+                },
+                { sessionID: "root", model: picked },
+              ]
+            : [
+                {
+                  sessionID: "root",
+                  model: { providerID: "anthropic", id: "claude-opus-4-1" },
+                },
+              ],
+        );
+      } finally {
+        cleanup?.();
+        clock.mockRestore();
+      }
+    });
+  }
+
   test("a root pick switched for cooldown is selected again when admissible", async () => {
     const dir = mkdtempSync(join(tmpdir(), "omr-v2-pick-"));
     try {

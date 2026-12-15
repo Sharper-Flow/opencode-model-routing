@@ -169,8 +169,9 @@ fail-open, TTL-pruned, cooperatively locked atomic writes):
   host model rather than guessing an older selection. An existing routing
   marker, including an equal legacy marker, is not evidence for this rule.
   Child sessions and sessions whose identity or configured primary cannot be
-  verified do not use it. Cooldown, blocklist, availability and family routing
-  still apply.
+  verified do not use it. The initial model is not retained when blocked,
+  rejected by a family veto, or redirected by provider-availability preflight.
+  Cooldown, blocklist, availability and family routing still apply.
 
 The TypeScript runtime targets the OpenCode plugin server API, which passes a
 main `@opencode-ai/sdk` client in `PluginInput.client`.

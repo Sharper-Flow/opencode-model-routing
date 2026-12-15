@@ -98,8 +98,10 @@ Recovery details:
   exists. If retained state expired or is unreadable and the ladder changed,
   this retains the current host model without guessing an older selection.
   Equal legacy markers, an unknown configured primary, and unverified or child
-  identities do not establish that preference. OpenCode 2 applies each return
-  to requests after the hook that issued the switch, as with every redirect.
+  identities do not establish that preference. The initial model is not retained
+  when blocked, rejected by a family veto, or redirected by provider-availability
+  preflight. OpenCode 2 applies each return to requests after the hook that
+  issued the switch, as with every redirect.
 - **Fail-soft**: when every alternative is blocked or cooling, the plugin logs
   `preemptive.no_allowed_model` and leaves the selection unchanged rather than
   killing the session.
