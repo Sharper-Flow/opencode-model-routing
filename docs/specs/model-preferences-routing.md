@@ -212,9 +212,12 @@ Under OpenCode 2 the plugin context replaces the client argument:
   short-circuit vetoes the host retry for the parent handoff. If a rate-limited
   request reached an old model after a different admissible model was selected,
   OMR keeps the child and leaves the host-approved retry unchanged. Other
-  outcomes leave OpenCode's retry policy standing. Structured V2 subagent
-  rate-limit retries distinguish the failed model and attempt while
-  deduplicating repeated delivery of the same attempt.
+  outcomes leave OpenCode's retry policy standing. Content refusals, and
+  statusless transport failures whose message names no classified model error,
+  are not model-health signals: they write no cooldown, move no session, and
+  leave OpenCode's retry decision standing. Structured V2 subagent rate-limit
+  retries distinguish the failed model and attempt while deduplicating repeated
+  delivery of the same attempt.
 - `ctx.event.subscribe` maps V2 `session.text.delta`, `session.reasoning.delta`,
   `session.tool.input.started`, `session.tool.called`, and
   `session.step.first-token` to TTFT clear and handles

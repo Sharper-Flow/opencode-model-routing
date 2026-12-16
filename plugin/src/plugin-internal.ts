@@ -2250,13 +2250,23 @@ export function classifyV2RetryError(error: unknown): ErrorCategory | null {
   // A content refusal is the provider's answer to this request, not a
   // model-health signal: it must not cool the model or move any session.
   if (name === "provider.content-filter") return null;
-  return classifySessionError({
+  const category = classifySessionError({
     name,
     data: {
       statusCode: status,
       message: typeof error.message === "string" ? error.message : undefined,
     },
   });
+  // A statusless transport failure is as likely a local network fault as a
+  // provider fault, so unless its message names a classified model error it
+  // must not cool the model; the host keeps its own retry decision.
+  if (
+    name === "provider.transport" &&
+    status === undefined &&
+    category === "unknown"
+  )
+    return null;
+  return category;
 }
 
 /**
