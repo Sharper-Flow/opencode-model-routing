@@ -547,6 +547,57 @@ test("V2 relaunch keeps the helper when the failure came from a model it was alr
   }
 });
 
+test("V2 child keeps a cooling parent pin and hands back only on the pin's own failure", async () => {
+  const { session, calls, hooks } = v2Fixture();
+  const cleanup = await setupV2Plugin({
+    session,
+    agent: {
+      get: async () => ({ data: { model: { providerID: "zai", id: "glm" } } }),
+    },
+    options: { agents: { scout: { fallback_models: ["minimax/flash"] } } },
+  });
+  try {
+    const error = { type: "provider.rate-limit", status: 429, message };
+    // Another session's failure cools the pinned model.
+    await hooks.get("retry")?.({
+      sessionID: "first",
+      agent: "scout",
+      model: { providerID: "openai", id: "sol" },
+      error,
+      attempt: 1,
+      decision: { retry: true, delay: 1000 },
+    });
+    calls.length = 0;
+
+    await hooks.get("context")?.({
+      sessionID: "child",
+      agent: "scout",
+      model: { providerID: "openai", id: "sol" },
+    });
+    expect(calls.filter((call) => call.method === "switchModel")).toEqual([]);
+
+    await hooks.get("retry")?.({
+      sessionID: "child",
+      agent: "scout",
+      model: { providerID: "openai", id: "sol" },
+      error,
+      attempt: 1,
+      decision: { retry: true, delay: 1000 },
+    });
+    const notices = calls.filter((call) => call.method === "synthetic");
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.args).toMatchObject({
+      sessionID: "parent",
+      metadata: { failedModel: "openai/sol" },
+    });
+    expect(calls.filter((call) => call.method === "interrupt")).toEqual([
+      { method: "interrupt", args: { sessionID: "child", resume: false } },
+    ]);
+  } finally {
+    cleanup?.();
+  }
+});
+
 test("V2 child collapses repeated non-rate-limit failures without an event agent", async () => {
   const { session, calls, hooks } = v2Fixture();
   const cleanup = await setupV2Plugin({

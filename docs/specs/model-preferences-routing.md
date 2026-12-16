@@ -123,6 +123,10 @@ failed model, recovery selects the highest eligible rung and excludes that
 failed model. Preemptive routing uses the same eligibility policy, while healthy
 manual selections and empty fallback lists remain unchanged. A manual pick in
 cooldown is recorded as the intended model and deferred until admissible.
+In a child session whose agent has a configured primary, a model off the
+ladder is the parent's pin: cooldown does not redirect it, while the blocklist,
+family veto, and availability preflight still apply. A failure of the pin
+follows the normal child handoff path.
 
 A fallback-served turn persists the fallback model on the session's last user
 message, and the OpenCode TUI re-imports that message's model whenever the
