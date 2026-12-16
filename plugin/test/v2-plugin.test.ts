@@ -222,6 +222,41 @@ describe("setupV2Plugin — lifecycle", () => {
 });
 
 describe("V2 retry hook — fallback once, no duplicate replay", () => {
+  test("typed content refusal stays on the root request and does not redirect another session", async () => {
+    const fixture = createMockV2Host({
+      agents: { general: { fallback_models: CHAIN } },
+    });
+    const cleanup = await setupV2Plugin(fixture.host);
+    try {
+      const event = retryEvent({
+        error: {
+          type: "provider.content-filter",
+          status: null,
+          message: "Provider blocked the response",
+        },
+        attempt: 2,
+        decision: { retry: false },
+      });
+      await fixture.mock.registeredHooks.get("retry")?.(event);
+      expect(event.decision).toEqual({ retry: false });
+      expect(event.error).toEqual({
+        type: "provider.content-filter",
+        status: null,
+        message: "Provider blocked the response",
+      });
+      await fixture.mock.registeredHooks.get("context")?.({
+        sessionID: "other",
+        agent: "general",
+        model: { providerID: "anthropic", id: "claude-opus-4-1" },
+      });
+      expect(fixture.mock.callsTo("session.switchModel")).toEqual([]);
+      expect(fixture.mock.callsTo("session.interrupt")).toEqual([]);
+      expect(fixture.mock.callsTo("session.prompt")).toEqual([]);
+    } finally {
+      cleanup?.();
+    }
+  });
+
   test("manual last fallback failure recovers to the configured primary", async () => {
     const fixture = createMockV2Host({
       agents: { general: { fallback_models: ["anthropic/claude-opus-4-1"] } },

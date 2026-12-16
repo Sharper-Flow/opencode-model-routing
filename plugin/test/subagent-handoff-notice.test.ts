@@ -455,6 +455,39 @@ test("V2 retry hook posts to parent before interrupting child", async () => {
   }
 });
 
+test("V2 typed content refusal leaves the helper and other sessions on their model", async () => {
+  const { session, calls, hooks } = v2Fixture();
+  const cleanup = await setupV2Plugin({
+    session,
+    options: { agents: { scout: { fallback_models: ["a/one", "b/two"] } } },
+  });
+  try {
+    const event = {
+      sessionID: "child",
+      agent: "scout",
+      model: { providerID: "a", id: "one" },
+      error: {
+        type: "provider.content-filter",
+        status: null,
+        message: "Provider blocked the response",
+      },
+      attempt: 2,
+      decision: { retry: false },
+    };
+    await hooks.get("retry")?.(event);
+    expect(event.decision).toEqual({ retry: false });
+    expect(event.error.message).toBe("Provider blocked the response");
+    await hooks.get("context")?.({
+      sessionID: "other",
+      agent: "scout",
+      model: { providerID: "a", id: "one" },
+    });
+    expect(calls).toEqual([]);
+  } finally {
+    cleanup?.();
+  }
+});
+
 test("V2 relaunch keeps the helper when the failure came from a model it was already redirected off", async () => {
   const { session, calls, hooks } = v2Fixture();
   const cleanup = await setupV2Plugin({
