@@ -82,6 +82,10 @@ export function classifySessionError(
   err: SessionErrorLike,
 ): ErrorCategory | null {
   const name = (err.name ?? "").toLowerCase();
+  // A provider refusal answers this request; it is not a model-health signal.
+  if (name === "contentfiltererror" || name === "provider.content-filter") {
+    return null;
+  }
   // User-initiated ESC/cancel arrives from OpenCode as MessageAbortedError
   // (AbortedError in message-v2.ts). It is a terminal user action, not a model
   // failure, so fallback rotation must not fire.

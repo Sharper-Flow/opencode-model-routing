@@ -6,6 +6,21 @@ import {
 import { parseMessageResetBoundary } from "../src/detection/reset-boundary.ts";
 
 describe("classifySessionError", () => {
+  test.each([
+    "ContentFilterError",
+    "provider.content-filter",
+    "CONTENTFILTERERROR",
+    "PROVIDER.CONTENT-FILTER",
+  ])("content filter refusal %s is not a model failure", (name) => {
+    expect(
+      classifySessionError({
+        name,
+        data: {
+          message: "The response was blocked by the provider's content filter",
+        },
+      }),
+    ).toBeNull();
+  });
   // Fixtures use the real {name, data:{...}} shape OpenCode emits — per
   // @opencode-ai/sdk EventSessionError union (ApiError, ProviderAuthError,
   // MessageAbortedError, MessageOutputLengthError, UnknownError). Name-only

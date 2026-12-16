@@ -60,67 +60,84 @@ function context() {
 }
 
 for (const source of ["session.error", "message.updated"] as const) {
-  test(`${source}: request-shape 400 leaves other sessions and processes on the primary`, async () => {
-    const ctx = context();
-    const failedClient = client();
-    await handleChatMessage(
-      ctx,
-      failedClient,
-      { sessionID: "failed", agent: "advisor" },
-      { message: { model: { ...primary } } },
-    );
-    handleChatParams(ctx, failedClient, {
-      sessionID: "failed",
-      agent: "advisor",
-    });
-    expect(ctx.ttft.has("failed")).toBe(true);
-    await handleEvent(ctx, failedClient, {
-      type: "message.updated",
-      properties: {
-        info: {
-          id: "assistant-1",
-          sessionID: "failed",
-          role: "assistant",
-          agent: "advisor",
-          ...primary,
+  for (const [label, failure] of [
+    ["request-shape 400", error],
+    [
+      "content filter refusal",
+      {
+        name: "ContentFilterError",
+        data: {
+          message: "The response was blocked by the provider's content filter",
         },
       },
-    });
-    const event: EventInputShape =
-      source === "session.error"
-        ? { type: source, properties: { sessionID: "failed", error } }
-        : {
-            type: source,
-            properties: {
-              info: {
-                id: "assistant-1",
-                sessionID: "failed",
-                role: "assistant",
-                agent: "advisor",
-                ...primary,
-                error,
-              },
-            },
-          };
-    await handleEvent(ctx, failedClient, event);
-
-    expect(ctx.ttft.has("failed")).toBe(false);
-    for (const observer of [context(), ctx]) {
-      const output = { message: { model: { ...primary } } };
+    ],
+  ] as const) {
+    test(`${source}: ${label} leaves other sessions and processes on the primary`, async () => {
+      const ctx = context();
+      const failedClient = client();
       await handleChatMessage(
-        observer,
-        client(),
-        { sessionID: "other", agent: "advisor" },
-        output,
+        ctx,
+        failedClient,
+        { sessionID: "failed", agent: "advisor" },
+        { message: { model: { ...primary } } },
       );
-      expect(output.message.model).toEqual(primary);
-      expect(observer.store.health.isInCooldown(key)).toBe(false);
-    }
-    expect(failedClient.callsTo("session.abort")).toHaveLength(0);
-    expect(failedClient.callsTo("session.prompt")).toHaveLength(0);
-    expect(ctx.ttft.has("failed")).toBe(false);
-    expect(fs.existsSync(path.join(dir, "cooldown.json"))).toBe(false);
-  });
+      handleChatParams(ctx, failedClient, {
+        sessionID: "failed",
+        agent: "advisor",
+      });
+      expect(ctx.ttft.has("failed")).toBe(true);
+      await handleEvent(ctx, failedClient, {
+        type: "message.updated",
+        properties: {
+          info: {
+            id: "assistant-1",
+            sessionID: "failed",
+            role: "assistant",
+            agent: "advisor",
+            ...primary,
+          },
+        },
+      });
+      const event: EventInputShape =
+        source === "session.error"
+          ? {
+              type: source,
+              properties: { sessionID: "failed", error: failure },
+            }
+          : {
+              type: source,
+              properties: {
+                info: {
+                  id: "assistant-1",
+                  sessionID: "failed",
+                  role: "assistant",
+                  agent: "advisor",
+                  ...primary,
+                  error: failure,
+                },
+              },
+            };
+      await handleEvent(ctx, failedClient, event);
+
+      expect(ctx.ttft.has("failed")).toBe(false);
+      for (const observer of [context(), ctx]) {
+        const output = { message: { model: { ...primary } } };
+        await handleChatMessage(
+          observer,
+          client(),
+          { sessionID: "other", agent: "advisor" },
+          output,
+        );
+        expect(output.message.model).toEqual(primary);
+        expect(observer.store.health.isInCooldown(key)).toBe(false);
+      }
+      expect(failedClient.callsTo("session.abort")).toHaveLength(0);
+      expect(failedClient.callsTo("session.prompt")).toHaveLength(0);
+      expect(failedClient.callsTo("session.revert")).toHaveLength(0);
+      expect(ctx.ttft.has("failed")).toBe(false);
+      expect(fs.existsSync(path.join(dir, "cooldown.json"))).toBe(false);
+    });
+  }
 }
 
 test("V2 request-shape 400 leaves host decision and other sessions unchanged", async () => {
