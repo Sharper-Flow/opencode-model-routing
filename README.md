@@ -420,6 +420,76 @@ The schema contract test is the guardrail that keeps the Go writer
 if either side stops referencing `fallback_models` or `blocked_models`,
 `make lint` fails.
 
+### Live fallback check
+
+After a deploy or restore, this check makes the installed plugin perform one
+fallback on purpose. A local server answers every request with HTTP 501, a
+temporary provider points at it, and one turn starts on that provider:
+
+```sh
+T=$(mktemp -d)
+mkdir -p "$T/www"
+cat >"$T/probe.json" <<'EOF'
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "omr-probe": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "omr-probe",
+      "options": { "baseURL": "http://127.0.0.1:47591/v1", "apiKey": "probe" },
+      "models": { "fail": { "name": "fail" } }
+    }
+  }
+}
+EOF
+(cd "$T/www" && exec python3 -m http.server 47591 --bind 127.0.0.1) & stub=$!
+cd "$T"
+OPENCODE_CONFIG="$T/probe.json" \
+OMR_LOG_FILE="$T/omr.log" \
+OPENCODE_MODEL_ROUTING_COOLDOWN="$T/cooldown.json" \
+OPENCODE_MODEL_ROUTING_SESSION_ROUTING="$T/session-routing.json" \
+OPENCODE_MODEL_ROUTING_SESSION_INTENT="$T/session-intent.json" \
+  opencode run --standalone --archived --agent build --model omr-probe/fail "Reply with exactly OK"
+kill "$stub"
+grep -E '"event":"(failure.signal|fallback.success)"' "$T/omr.log"
+```
+
+A pass prints `OK` and logs one `failure.signal` with `category`
+`server_error` and `failedModel` `omr-probe/fail`, then one `fallback.success`
+from `omr-probe/fail` to the agent's first healthy chain entry at `depth` 1.
+Port 47591 is arbitrary; any free local port works if `probe.json` matches.
+
+The check leaves shared state alone:
+
+- OpenCode merges the `OPENCODE_CONFIG` file over the global config for this
+  process only; the global config is not edited.
+- `--standalone` runs a private server, so the variables reach the plugin. The
+  shared background service would not see them.
+- The `OPENCODE_MODEL_ROUTING_*` variables keep the probe's cooldown and
+  session markers out of the shared state files. `--archived` keeps the session
+  out of session lists.
+- The plugin writes a log file only when `OMR_LOG_FILE` is set. A wrapper that
+  exports its own `OMR_LOG_FILE` decides where the events land.
+
+The check costs one short request on the first healthy model of the chosen
+agent's chain. Choose a primary agent (`opencode debug agents` lists each
+agent's mode) whose `fallback_models` chain is not empty; an empty chain does
+not enable routing.
+
+Two tempting probes do not work. A nonexistent model key fails before OpenCode
+records an assistant message, so the plugin cannot attribute the error to a
+model: it logs `failure.unattributed` and does not fall back. A client error
+in the 4xx range other than 402, 404 or 408, without quota or rate-limit
+wording, is not a fallback trigger. A 5xx from a reachable provider is
+classified `server_error` and attributed, which is why the probe uses a local
+server.
+
+The check proves that the installed OpenCode, the deployed plugin, the live
+chain for that agent and the retry path work together. It does not prove that
+any real provider fails over. `scripts/e2e-v2-runtime.sh` is different: it
+tests the packed workspace build against a pinned OpenCode version in a
+sandbox.
+
 ## Repository layout
 
 ```text
