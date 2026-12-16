@@ -37,6 +37,8 @@ export interface PreemptiveInput {
   // degraded vetoes it only when this agent opted in.
   snapshot?: AvailabilitySnapshotV1 | null;
   fallbackOnClaudeDegraded?: boolean;
+  // The arrival is a parent's off-ladder pin on a child: cooldown keeps it.
+  pinnedChild?: boolean;
 }
 
 // What applyResumeReturn needs beyond PreemptiveInput: the persisted marker
@@ -304,8 +306,16 @@ export function applyPreemptiveSkip(
     chain = matches[0]!;
   }
 
-  if (!store.health.isInCooldown(key)) {
-    // Healthy — leave the user's selection alone.
+  const cooling = store.health.isInCooldown(key);
+  if (cooling && input.pinnedChild) {
+    logger.info("preemptive.pinned_child_retained", {
+      sessionId: input.sessionId,
+      agent: input.agentName,
+      model: key,
+    });
+  }
+  if (!cooling || input.pinnedChild) {
+    // Healthy, or a parent's pin on a child — leave the selection alone.
     // Also remember this is our session-current.
     const state = store.sessions.get(input.sessionId);
     if (!state.currentModel) {

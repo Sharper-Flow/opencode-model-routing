@@ -65,6 +65,98 @@ async function routeFreshChild(
 }
 
 describe("fresh sub-agent cooldown redirect through createPluginContext", () => {
+  test("retains an off-ladder child pin in cooldown on repeated turns and restart", async () => {
+    const sessionId = "ses_pinned_child";
+    const client = freshChildClient(sessionId);
+    const ctx = createPluginContext({ logger: silentLogger });
+    ctx.chains.set(AGENT, CHAIN);
+    ctx.primaryAgents.add(AGENT);
+    await ctx.store.health.cooldown("p/pin" as ModelKey, 60_000, "unknown");
+
+    for (const context of [
+      ctx,
+      ctx,
+      createPluginContext({ logger: silentLogger }),
+    ]) {
+      context.chains.set(AGENT, CHAIN);
+      context.primaryAgents.add(AGENT);
+      const output = {
+        message: { model: { providerID: "p", modelID: "pin" } },
+      };
+      await handleChatMessage(
+        context,
+        client,
+        { sessionID: sessionId, agent: AGENT },
+        output,
+      );
+      expect(output.message.model).toEqual({ providerID: "p", modelID: "pin" });
+      expect(context.store.sessions.get(sessionId).currentModel).toBe("p/pin");
+      expect(context.store.sessions.get(sessionId).originalModel).toBe("p/pin");
+    }
+  });
+
+  test.each([
+    {
+      name: "in-ladder child",
+      model: PRIMARY,
+      primary: true,
+      identity: "child",
+      blocked: false,
+      expected: FALLBACK,
+    },
+    {
+      name: "child without configured primary",
+      model: "p/pin" as ModelKey,
+      primary: false,
+      identity: "child",
+      blocked: false,
+      expected: PRIMARY,
+    },
+    {
+      name: "unverifiable identity",
+      model: "p/pin" as ModelKey,
+      primary: true,
+      identity: "error",
+      blocked: false,
+      expected: PRIMARY,
+    },
+    {
+      name: "blocked child pin",
+      model: "p/pin" as ModelKey,
+      primary: true,
+      identity: "child",
+      blocked: true,
+      expected: PRIMARY,
+    },
+  ])(
+    "$name still redirects",
+    async ({ model, primary, identity, blocked, expected }) => {
+      const ctx = createPluginContext({ logger: silentLogger });
+      ctx.chains.set(AGENT, CHAIN);
+      if (primary) ctx.primaryAgents.add(AGENT);
+      if (blocked) ctx.blocked.set(AGENT, new Set([model]));
+      await ctx.store.health.cooldown(model, 60_000, "unknown");
+      const sessionId = "ses_cooldown_child";
+      const client =
+        identity === "error"
+          ? new MockClient({ getError: new Error("unavailable") })
+          : freshChildClient(sessionId);
+      const [providerID, modelID] = model.split("/");
+      const output = {
+        message: { model: { providerID: providerID!, modelID: modelID! } },
+      };
+      await handleChatMessage(
+        ctx,
+        client,
+        { sessionID: sessionId, agent: AGENT },
+        output,
+      );
+      expect(
+        `${output.message.model.providerID}/${output.message.model.modelID}`,
+      ).toBe(expected);
+    },
+  );
+
   test("session metadata alone redirects a cooled fresh child before dispatch", async () => {
     const ctx = createPluginContext({ logger: silentLogger });
     ctx.chains.set(AGENT, CHAIN);

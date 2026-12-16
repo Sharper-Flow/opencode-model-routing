@@ -56,6 +56,7 @@ import {
   type RoutingMarkerEntry,
   RoutingMarkerStore,
 } from "./state/routing-marker-store.ts";
+import type { SessionState } from "./state/session-state.ts";
 import { FallbackStore } from "./state/store.ts";
 import { AssistantProvenance, TtftRegistry } from "./ttft.ts";
 import {
@@ -461,18 +462,22 @@ async function readSessionIdentity(
     const response = await client.session.get({
       path: { id: sessionId },
     } as never);
-    const data = unwrapSdkData(response);
-    const parentID = isRecord(data) ? (data.parentID as unknown) : undefined;
-    const hasParent = typeof parentID === "string" && parentID.length > 0;
-    state.isSubagent = hasParent;
-    state.parentSessionId = hasParent ? parentID : null;
-    const agent = isRecord(data) ? data.agent : undefined;
-    if (typeof agent === "string" && agent.trim().length > 0) {
-      state.agentName = agent;
-    }
+    recordSessionIdentity(state, unwrapSdkData(response));
   } catch {
     // Defensive: leave isSubagent undefined so a later retry can re-attempt
     // detection. Treat current call as "not a subagent" → recover normally.
+  }
+}
+
+// Caches one session.get result as the session's structural identity.
+function recordSessionIdentity(state: SessionState, data: unknown): void {
+  const parentID = isRecord(data) ? (data.parentID as unknown) : undefined;
+  const hasParent = typeof parentID === "string" && parentID.length > 0;
+  state.isSubagent = hasParent;
+  state.parentSessionId = hasParent ? parentID : null;
+  const agent = isRecord(data) ? data.agent : undefined;
+  if (typeof agent === "string" && agent.trim().length > 0) {
+    state.agentName = agent;
   }
 }
 
@@ -693,6 +698,7 @@ export async function handleChatMessage(
         path: { id: sessionId },
       } as never);
       const identity = unwrapSdkData(response);
+      recordSessionIdentity(state, identity);
       freshHostPreference =
         isRecord(identity) &&
         identity.id === sessionId &&
@@ -773,8 +779,34 @@ export async function handleChatMessage(
     !(agentName && ctx.blocked.get(agentName)?.has(hookModelKey)) &&
     !familyVeto?.(hookModelKey);
 
+  // A child arriving off its agent's configured ladder carries its parent's
+  // model pin. Identity is read only when the pin is cooling, the one case
+  // where it changes routing.
+  const preflightKey = preflightModel
+    ? (`${preflightModel.providerID}/${preflightModel.modelID}` as ModelKey)
+    : undefined;
+  let pinnedChild = false;
+  if (
+    preflightKey &&
+    agentName &&
+    ctx.primaryAgents.has(agentName) &&
+    chain?.length &&
+    !chain.includes(preflightKey) &&
+    ctx.store.health.isInCooldown(preflightKey)
+  ) {
+    await readSessionIdentity(sessionId, client, ctx.store);
+    pinnedChild = state.isSubagent === true;
+  }
+
   applyPreemptiveSkip(
-    { sessionId, agentName, output, snapshot, fallbackOnClaudeDegraded },
+    {
+      sessionId,
+      agentName,
+      output,
+      snapshot,
+      fallbackOnClaudeDegraded,
+      pinnedChild,
+    },
     ctx.store,
     ctx.chains,
     ctx.config,
