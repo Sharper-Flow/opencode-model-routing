@@ -2215,6 +2215,8 @@ export function classifyV2RetryError(error: unknown): ErrorCategory | null {
   const name = typeof error.type === "string" ? error.type : undefined;
   const status = typeof error.status === "number" ? error.status : undefined;
   if (name === undefined && status === undefined) return null;
+  // A content refusal is the provider's answer to this request, not a
+  // model-health signal: it must not cool the model or move any session.
   if (name === "provider.content-filter") return null;
   return classifySessionError({
     name,
