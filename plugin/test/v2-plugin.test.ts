@@ -222,6 +222,36 @@ describe("setupV2Plugin — lifecycle", () => {
 });
 
 describe("V2 retry hook — fallback once, no duplicate replay", () => {
+  test("statusless transport retry leaves both sessions on their model", async () => {
+    const fixture = createMockV2Host({
+      agents: { general: { fallback_models: CHAIN } },
+    });
+    const cleanup = await setupV2Plugin(fixture.host);
+    try {
+      const event = retryEvent({
+        error: {
+          type: "provider.transport",
+          status: null,
+          message: "WebSocket closed with code 1000",
+        },
+        attempt: 2,
+        decision: { retry: true },
+      });
+      await fixture.mock.registeredHooks.get("retry")?.(event);
+      expect(event.decision).toEqual({ retry: true });
+      await fixture.mock.registeredHooks.get("context")?.({
+        sessionID: "other",
+        agent: "general",
+        model: { providerID: "anthropic", id: "claude-opus-4-1" },
+      });
+      expect(fixture.mock.callsTo("session.switchModel")).toEqual([]);
+      expect(fixture.mock.callsTo("session.interrupt")).toEqual([]);
+      expect(fixture.mock.callsTo("session.prompt")).toEqual([]);
+    } finally {
+      cleanup?.();
+    }
+  });
+
   test("typed content refusal stays on the root request and does not redirect another session", async () => {
     const fixture = createMockV2Host({
       agents: { general: { fallback_models: CHAIN } },
@@ -928,6 +958,30 @@ describe("V2 TTFT recovery — end-to-end through the timer entrance", () => {
 });
 
 describe("V2 classification and event narrowing", () => {
+  test("statusless transport failures do not mask classified model errors", () => {
+    expect(
+      classifyV2RetryError({
+        type: "provider.transport",
+        status: null,
+        message: "WebSocket closed with code 1000",
+      }),
+    ).toBeNull();
+    expect(
+      classifyV2RetryError({
+        type: "provider.transport",
+        status: null,
+        message: "usage limit reached",
+      }),
+    ).toBe("quota_exhausted");
+    expect(
+      classifyV2RetryError({
+        type: "provider.transport",
+        status: 503,
+        message: "service unavailable",
+      }),
+    ).toBe("server_error");
+  });
+
   test("classifyV2RetryError reuses the shared session.error policy", () => {
     expect(
       classifyV2RetryError({
