@@ -459,15 +459,15 @@ A pass prints `OK` and logs one `failure.signal` with `category`
 from `omr-probe/fail` to the agent's first healthy chain entry at `depth` 1.
 Port 47591 is arbitrary; any free local port works if `probe.json` matches.
 
-The check leaves shared state alone:
+The check keeps config, routing state and its log out of shared files:
 
 - OpenCode merges the `OPENCODE_CONFIG` file over the global config for this
   process only; the global config is not edited.
 - `--standalone` runs a private server, so the variables reach the plugin. The
   shared background service would not see them.
 - The `OPENCODE_MODEL_ROUTING_*` variables keep the probe's cooldown and
-  session markers out of the shared state files. `--archived` keeps the session
-  out of session lists.
+  session markers out of the shared state files. `--archived` stores the
+  session but hides it from session lists.
 - The plugin writes a log file only when `OMR_LOG_FILE` is set. A wrapper that
   exports its own `OMR_LOG_FILE` decides where the events land.
 
@@ -478,11 +478,12 @@ not enable routing.
 
 Two tempting probes do not work. A nonexistent model key fails before OpenCode
 records an assistant message, so the plugin cannot attribute the error to a
-model: it logs `failure.unattributed` and does not fall back. A client error
-in the 4xx range other than 402, 404 or 408, without quota or rate-limit
-wording, is not a fallback trigger. A 5xx from a reachable provider is
-classified `server_error` and attributed, which is why the probe uses a local
-server.
+model: it logs `failure.unattributed` and does not fall back. Most 4xx client
+errors, such as 400 or 422, get no category and do not fall back unless their
+message names a quota, rate-limit, auth, model or server failure; 401, 403 and
+429 do fall back, as auth or rate-limit failures. A 5xx from a reachable
+provider is classified `server_error` and attributed, which is why the probe
+uses a local server.
 
 The check proves that the installed OpenCode, the deployed plugin, the live
 chain for that agent and the retry path work together. It does not prove that
