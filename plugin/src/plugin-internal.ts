@@ -2257,7 +2257,9 @@ export function classifyV2RetryError(error: unknown): ErrorCategory | null {
       message: typeof error.message === "string" ? error.message : undefined,
     },
   });
-  // A statusless transport failure is not a model-health signal; leave the host retry decision standing.
+  // A statusless transport failure is as likely a local network fault as a
+  // provider fault, so unless its message names a classified model error it
+  // must not cool the model; the host keeps its own retry decision.
   if (
     name === "provider.transport" &&
     status === undefined &&
