@@ -2215,6 +2215,7 @@ export function classifyV2RetryError(error: unknown): ErrorCategory | null {
   const name = typeof error.type === "string" ? error.type : undefined;
   const status = typeof error.status === "number" ? error.status : undefined;
   if (name === undefined && status === undefined) return null;
+  if (name === "provider.content-filter") return null;
   return classifySessionError({
     name,
     data: {
