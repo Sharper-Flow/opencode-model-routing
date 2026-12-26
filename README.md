@@ -70,11 +70,13 @@ Recovery details:
   processes through a cooldown file, so a fresh OpenCode session does not
   immediately re-probe a dead model.
 - **Sub-agent aware**: on OpenCode 2, a classified provider failure can move
-  the child onto a healthy fallback in the same session. A late failure from
-  the old model does not displace a healthy fallback already selected.
-  OpenCode 1 hands a failed child back to its parent. OpenCode 2 still hands
-  the child back on a first-token timeout, an off-ladder parent pin failure,
-  or when the fallback ladder is exhausted or reaches its depth cap.
+  the child onto a healthy fallback in the same session, including when
+  Claude becomes unavailable mid-request. A late failure from the old model
+  keeps the selected fallback if it is still eligible, or moves to the next
+  eligible rung. OpenCode 1 hands a failed child back to its parent.
+  OpenCode 2 still hands the child back on a first-token timeout, a failure
+  on a parent pin the child is still using, or when the ladder is exhausted
+  or reaches its depth cap.
   When supported, the plugin queues a notice before requesting cancellation,
   naming the cause, failed model and any fallback candidate. A fresh launch
   may route differently, and cancellation is not guaranteed.

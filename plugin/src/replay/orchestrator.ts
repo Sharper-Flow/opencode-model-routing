@@ -332,22 +332,26 @@ export async function attemptFallback(
   try {
     const state = store.sessions.get(sessionId);
     const current = state.currentModel;
-    const handBackChild =
-      args.isSubagent &&
-      (!args.replayTail || reason === "ttft_timeout" || args.failedModelPinned);
-    // Retry-hook identity deduplicates V2 child deliveries. Inside the
-    // session window a failure of the selected rung can advance; an old
-    // model's failure can only keep the selected rung. lastServedModel
-    // records the host's selection, not proof of which model sent the request.
+    // Retry-hook identity deduplicates V2 child deliveries. A selected
+    // child rung can recover inside the session-wide window. lastServedModel
+    // records a host selection, not proof of which model sent the request.
     const selectedChildModel =
       args.isSubagent &&
-      !handBackChild &&
+      args.replayTail &&
+      reason !== "ttft_timeout" &&
       args.failedModel &&
       current &&
       state.lastServedModel === current &&
       chain.includes(current)
         ? current
         : null;
+    const childLeftFailedModel =
+      selectedChildModel !== null && selectedChildModel !== args.failedModel;
+    const handBackChild =
+      args.isSubagent &&
+      (!args.replayTail ||
+        reason === "ttft_timeout" ||
+        (args.failedModelPinned && !childLeftFailedModel));
     if (
       !selectedChildModel &&
       store.sessions.isInDedupWindow(sessionId, config.dedupWindowMs)
@@ -446,20 +450,19 @@ export async function attemptFallback(
       await store.health.cooldown(cooldownTarget, cooldownMs, reason);
     }
 
-    if (selectedChildModel && selectedChildModel !== args.failedModel) {
-      // A late error can cool the old model but cannot consume a rung or
-      // retry on a selected model that has since become inadmissible.
-      if (
-        !isModelAdmissible(
-          selectedChildModel,
-          store.health,
-          args.blocked,
-          args.unavailableVeto,
-          args.familyVeto,
-        )
-      ) {
-        return { success: false, error: "selected model unavailable" };
-      }
+    // A late error stays on the selected rung only if that rung is still
+    // admissible. Otherwise normal recovery resolves the next eligible rung,
+    // still attributing the failure and its cooldown to the old model.
+    if (
+      childLeftFailedModel &&
+      isModelAdmissible(
+        selectedChildModel,
+        store.health,
+        args.blocked,
+        args.unavailableVeto,
+        args.familyVeto,
+      )
+    ) {
       logger.info("fallback.subagent_kept", {
         sessionId,
         serving: selectedChildModel,

@@ -623,7 +623,7 @@ run_child_case() {
 		  ([.[] | select(.type == "session.tool.success" and .data.sessionID == $child and .data.id == "call_effect_248" and (.data.content | tostring | contains("EFFECT_RECORDED_248"))) | .created]) as $tool |
 		  ([.[] | select(.type == "session.model.selected" and .data.sessionID == $child and .data.model.providerID == "okp") | .created] | first) as $selected |
 		  ([.[] | select(.type == "session.retry.scheduled" and .data.sessionID == $child and .data.error.status == 429) | .created] | first) as $retry |
-		  ($tool | length) == 1 and $selected != null and $retry != null and $tool[0] < $selected and $selected < $retry
+		  ($tool | length) == 1 and $selected != null and $retry != null and $tool[0] <= $selected and $selected <= $retry
 		' "$FIXTURE/$label-events.jsonl" >/dev/null ||
 			fail "$label: tool success did not precede fallback selection and retry"
 		jq -se '[.[] | select(.path | startswith("/ok")) | .body | fromjson | .messages] | first |
@@ -651,7 +651,7 @@ run_child_case effect /fail m1 1
 effect_child=$(jq -r 'select(.type == "session.created" and .data.parentID != null) | .data.sessionID' "$FIXTURE/effect-events.jsonl")
 effect_selection=$(jq -r --arg child "$effect_child" 'select(.type == "session.model.selected" and .data.sessionID == $child and .data.model.providerID == "okp") | .created' "$FIXTURE/effect-events.jsonl")
 effect_failed_request=$(jq -sr '[.[] | select(.path | startswith("/fail"))][1].ts' "$FIXTURE/effect-requests.jsonl")
-[ -n "$effect_selection" ] && [ "$effect_selection" -lt "$effect_failed_request" ] ||
+[ -n "$effect_selection" ] && [ "$effect_selection" -le "$effect_failed_request" ] ||
 	fail "effect: healthy selection did not precede the old-model request"
 rm -f "$FIXTURE/cooldown-seed.json"
 

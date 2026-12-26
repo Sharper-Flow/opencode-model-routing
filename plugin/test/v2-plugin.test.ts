@@ -423,10 +423,7 @@ describe("V2 retry hook — fallback once, no duplicate replay", () => {
         message: "The usage limit has been reached",
       },
     ],
-    [
-      "auth_error",
-      { type: "APIError", status: 401, message: "Unauthorized" },
-    ],
+    ["auth_error", { type: "APIError", status: 401, message: "Unauthorized" }],
     [
       "server_error",
       { type: "APIError", status: 500, message: "upstream exploded" },
@@ -458,7 +455,10 @@ describe("V2 retry hook — fallback once, no duplicate replay", () => {
 
         expect(event.decision).toEqual({ retry: true, delay: 250 });
         expect(fixture.mock.callsTo("session.switchModel")).toEqual([
-          { sessionID: "child", model: { providerID: "openai", id: "gpt-5.2" } },
+          {
+            sessionID: "child",
+            model: { providerID: "openai", id: "gpt-5.2" },
+          },
         ]);
         expect(fixture.mock.callsTo("session.interrupt")).toEqual([]);
         expect(fixture.mock.callsTo("session.prompt")).toEqual([]);
