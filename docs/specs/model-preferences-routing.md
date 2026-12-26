@@ -213,11 +213,14 @@ Under OpenCode 2 the plugin context replaces the client argument:
   selection. The root exhaustion guard is unchanged.
   A late error cools the previous model, not the selected fallback. If the
   selected fallback is still admissible, OMR keeps it and preserves an
-  approved host delay. For each left-behind model, OMR overrides a host veto
-  at most once before the next context hook. If the selected fallback is
-  no longer admissible, OMR moves the child to the next eligible rung or
-  hands it back when none remains or the depth cap is reached.
-  A child's retry signals deduplicate by model and attempt until the next
+  approved host delay. OMR overrides a host veto for one attempt number per
+  left-behind model. An overlapping request with the same model and attempt
+  can retry on the selected fallback without extending the old model's
+  cooldown, advancing the ladder, or handing the child back. If the
+  selected fallback is no longer admissible, a distinct failure can move
+  the child to the next eligible rung or hand it back at exhaustion.
+  A child's retry signals deduplicate by model and attempt. OMR clears that
+  record, the veto overrides, and the handback flag on a new execution or
   conversation context. A failure from the newly selected fallback can
   advance within the session-wide dedup window. The root and V1 dedup rules
   do not change.
@@ -227,7 +230,9 @@ Under OpenCode 2 the plugin context replaces the client argument:
   Content refusals and statusless transport failures whose message names no
   classified model error are not model-health signals. They write no
   cooldown, move no session, and leave OpenCode's retry decision standing.
-- `ctx.event.subscribe` maps V2 `session.text.delta`, `session.reasoning.delta`,
+- `ctx.event.subscribe` resets child retry state on `session.execution.started`
+  so compaction can recover before a conversation context hook runs. It maps
+  V2 `session.text.delta`, `session.reasoning.delta`,
   `session.tool.input.started`, `session.tool.called`, and
   `session.step.first-token` to TTFT clear and handles
   cleanup (`session.deleted`). V2 events are not fed into the failure

@@ -41,9 +41,10 @@ export interface SessionState {
   // sessions where the parent Task tool observes cancel events as
   // terminal — see detectSubagent() in plugin-internal.ts.
   isSubagent?: boolean;
-  // V2 child retry state, reset by the next conversation context hook.
+  // V2 child retry state, reset when an execution starts or a conversation
+  // context hook runs.
   v2ChildHandedBack?: boolean;
-  v2ChildVetoOverrides?: Set<ModelKey>;
+  v2ChildVetoOverrides?: Map<ModelKey, number>;
   // Parent session id captured by the same session.get that resolves
   // isSubagent. `null` once confirmed primary. Used by the family
   // disjointness constraint to find the requesting session's model.

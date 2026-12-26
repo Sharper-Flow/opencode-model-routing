@@ -383,6 +383,29 @@ describe("V2 retry hook — fallback once, no duplicate replay", () => {
     expect(fixture.mock.callsTo("session.interrupt").length).toBe(0);
   });
 
+  test("a root retry switches and approves fallback when session.get rejects", async () => {
+    const fixture = createMockV2Host({
+      agents: { general: { fallback_models: CHAIN } },
+    });
+    const get = spyOn(fixture.mock.session, "get").mockRejectedValue(
+      new Error("session unavailable"),
+    );
+    const cleanup = await setupV2Plugin(fixture.host);
+    try {
+      const event = retryEvent({ decision: { retry: false } });
+      await fixture.mock.registeredHooks.get("retry")?.(event);
+      expect(get).toHaveBeenCalledWith({ sessionID: "s1" });
+      expect(event.decision).toEqual({ retry: true, delay: 250 });
+      expect(fixture.mock.callsTo("session.switchModel")).toEqual([
+        { sessionID: "s1", model: { providerID: "openai", id: "gpt-5.2" } },
+      ]);
+      expect(fixture.mock.callsTo("session.interrupt")).toEqual([]);
+    } finally {
+      get.mockRestore();
+      cleanup?.();
+    }
+  });
+
   test("root retains its dedup window for a different model and error category", async () => {
     const fixture = createMockV2Host({
       agents: { general: { fallback_models: [...CHAIN, "google/gemini"] } },

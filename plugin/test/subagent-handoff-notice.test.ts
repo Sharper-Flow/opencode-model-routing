@@ -1018,6 +1018,137 @@ test("V2 child overrides a veto for a left-behind model once per context", async
   }
 });
 
+test("V2 execution start clears a child's handback before its next retry hook", async () => {
+  const { session, calls, hooks } = v2Fixture();
+  const started = Promise.withResolvers<unknown>();
+  const consumed = Promise.withResolvers<void>();
+  const cleanup = await setupNoticeV2Plugin({
+    session,
+    options: {
+      cooldownMsByCategory: { auth_error: 1000 },
+      agents: { scout: { fallback_models: ["a/one", "b/two"] } },
+    },
+    event: {
+      async *subscribe() {
+        yield await started.promise;
+        consumed.resolve();
+      },
+    },
+  });
+  const start = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(start);
+  const retry = hooks.get("retry")!;
+  const childFailure = () => ({
+    sessionID: "child",
+    agent: "scout",
+    model: { providerID: "a", id: "one" },
+    error: quotaError,
+    attempt: 2,
+    decision: { retry: false },
+  });
+  try {
+    await retry({
+      ...childFailure(),
+      sessionID: "sibling",
+      model: { providerID: "b", id: "two" },
+      error: authError,
+    });
+    calls.length = 0;
+    await retry(childFailure());
+    expect(calls.map((call) => call.method)).toEqual([
+      "synthetic",
+      "interrupt",
+    ]);
+    expect(calls[0]?.args).toMatchObject({
+      sessionID: "parent",
+      metadata: { failedModel: "a/one", nextModel: null },
+    });
+    expect(calls[1]?.args).toEqual({ sessionID: "child", resume: false });
+
+    clock.mockReturnValue(start + 1001);
+    started.resolve({
+      type: "session.execution.started",
+      data: { sessionID: "child" },
+    });
+    await consumed.promise;
+    const resumed = childFailure();
+    await retry(resumed);
+    expect<HostRetryDecision>(resumed.decision).toEqual({
+      retry: true,
+      delay: 250,
+    });
+    expect(calls.slice(2)).toEqual([
+      {
+        method: "switchModel",
+        args: { sessionID: "child", model: { providerID: "b", id: "two" } },
+      },
+    ]);
+  } finally {
+    started.resolve(undefined);
+    clock.mockRestore();
+    cleanup?.();
+  }
+});
+
+test("V2 overlapping retry neither extends cooldown nor advances an unavailable selection", async () => {
+  const { session, calls, hooks } = v2Fixture();
+  const cleanup = await setupNoticeV2Plugin({
+    session,
+    options: {
+      cooldownMsByCategory: { auth_error: 1000 },
+      agents: { scout: { fallback_models: ["a/one", "b/two", "c/three"] } },
+    },
+  });
+  const start = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(start);
+  const retry = hooks.get("retry")!;
+  const oldModel = { providerID: "a", id: "one" };
+  const selectedModel = { providerID: "b", id: "two" };
+  const request = { sessionID: "child", agent: "scout", model: oldModel };
+  const fail = () => ({
+    ...request,
+    error: authError,
+    attempt: 2,
+    decision: { retry: false },
+  });
+  try {
+    await retry(fail());
+    clock.mockReturnValue(start + 250);
+    const overlap = fail();
+    await retry(overlap);
+    expect<HostRetryDecision>(overlap.decision).toEqual({
+      retry: true,
+      delay: 250,
+    });
+    expect(calls).toEqual([
+      {
+        method: "switchModel",
+        args: { sessionID: "child", model: selectedModel },
+      },
+    ]);
+
+    clock.mockReturnValue(start + 1001);
+    calls.length = 0;
+    await hooks.get("context")?.({ ...request, sessionID: "observer" });
+    expect(calls).toEqual([]);
+
+    await retry({
+      ...fail(),
+      sessionID: "sibling",
+      model: selectedModel,
+      error: quotaError,
+    });
+    calls.length = 0;
+    const duplicate = fail();
+    await retry(duplicate);
+    expect(duplicate.decision).toEqual({ retry: false });
+    expect(calls).toEqual([]);
+  } finally {
+    clock.mockRestore();
+    cleanup?.();
+  }
+});
+
 for (const [category, error] of [
   ["quota", quotaError],
   ["auth", authError],
@@ -1057,7 +1188,16 @@ for (const [category, error] of [
         decision: { retry: false },
       };
       await retry(duplicate);
-      expect(duplicate.decision).toEqual({ retry: false });
+      expect<HostRetryDecision>(duplicate.decision).toEqual({
+        retry: true,
+        delay: 250,
+      });
+      const repeated = { ...duplicate, decision: { retry: false } };
+      await retry(repeated);
+      expect<HostRetryDecision>(repeated.decision).toEqual({
+        retry: true,
+        delay: 250,
+      });
       expect(calls).toEqual([
         {
           method: "switchModel",

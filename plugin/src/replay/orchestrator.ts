@@ -79,6 +79,9 @@ export interface AttemptFallbackArgs {
   isSubagent?: boolean;
   // The failed model was a parent pin outside the child's configured ladder.
   failedModelPinned?: boolean;
+  // A repeated V2 retry can use an already selected rung, but it cannot
+  // cool a model, spend another rung, or hand the child back.
+  keepSelectedOnly?: boolean;
   // When true, the failure belongs to a different agent than the session's
   // tracked agent (the compaction case): cool the failing model under
   // existing category rules and stop. No chain resolution, no replay tail,
@@ -431,14 +434,16 @@ export async function attemptFallback(
     // fallback. The exhausted path needs it too: the failed model stays
     // benched for every OTHER session sharing it (the cooldown store is
     // cross-session), so sibling lanes do not each rediscover the death.
-    const cooldownMs = await resolveCooldownMs(
-      config,
-      reason,
-      cooldownTarget,
-      args.quotaBoundary,
-      args.errorText,
-    );
-    if (cooldownTarget) {
+    const cooldownMs = args.keepSelectedOnly
+      ? undefined
+      : await resolveCooldownMs(
+          config,
+          reason,
+          cooldownTarget,
+          args.quotaBoundary,
+          args.errorText,
+        );
+    if (cooldownTarget && cooldownMs !== undefined) {
       // KD8 (validator finding #3): await cooldown persist settle before
       // dispatching the replacement spawn (or returning from any
       // short-circuit below). Sibling processes that observe the same failure
@@ -463,13 +468,15 @@ export async function attemptFallback(
         args.familyVeto,
       )
     ) {
-      logger.info("fallback.subagent_kept", {
-        sessionId,
-        serving: selectedChildModel,
-        failedModel: cooldownTarget,
-        reason,
-        cooldownMs,
-      });
+      if (!args.keepSelectedOnly) {
+        logger.info("fallback.subagent_kept", {
+          sessionId,
+          serving: selectedChildModel,
+          failedModel: cooldownTarget,
+          reason,
+          cooldownMs,
+        });
+      }
       return {
         success: true,
         fallbackModel: selectedChildModel,
@@ -479,6 +486,7 @@ export async function attemptFallback(
         cooldownMs,
       };
     }
+    if (args.keepSelectedOnly) return { success: false, error: "duplicate" };
 
     const next = resolveFallbackModel(
       cooldownTarget,
