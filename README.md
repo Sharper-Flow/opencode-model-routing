@@ -69,14 +69,17 @@ Recovery details:
   fallback whenever no fresh boundary exists. Cooldowns are shared across
   processes through a cooldown file, so a fresh OpenCode session does not
   immediately re-probe a dead model.
-- **Sub-agent aware**: the failed model is cooled when applicable, and a fresh
-  replacement passes through preemptive routing instead of a mid-turn replay.
-  On OpenCode 2, when a rate-limited request reached an old model after a
-  different healthy model was selected, a host-approved retry keeps the same
-  child running on the selected model.
-  When supported, the plugin queues a notice for the parent before requesting
-  cancellation, naming the cause, failed model and any fallback candidate.
-  A fresh launch may route differently, and cancellation is not guaranteed.
+- **Sub-agent aware**: on OpenCode 2, a classified provider failure can move
+  the child onto a healthy fallback in the same session, including when
+  Claude becomes unavailable mid-request. A late failure from the old model
+  keeps the selected fallback if it is still eligible, or moves to the next
+  eligible rung. OpenCode 1 hands a failed child back to its parent.
+  OpenCode 2 still hands the child back on a first-token timeout, a failure
+  on a parent pin the child is still using, or when the ladder is exhausted
+  or reaches its depth cap.
+  When supported, the plugin queues a notice before requesting cancellation,
+  naming the cause, failed model and any fallback candidate. A fresh launch
+  may route differently, and cancellation is not guaranteed.
 - **Resume returns to the original**: a fallback-served turn persists the
   fallback model on the session's last user message, and OpenCode's TUI
   re-imports that model when the session resumes — without a countermeasure

@@ -126,7 +126,7 @@ cooldown is recorded as the intended model and deferred until admissible.
 In a child session whose agent has a configured primary, a model off the
 ladder is the parent's pin: cooldown does not redirect it, while the blocklist,
 family veto, and availability preflight still apply. A failure of the pin
-follows the normal child handoff path.
+follows the normal child handoff path only while the child is still on the pin.
 
 A fallback-served turn persists the fallback model on the session's last user
 message, and the OpenCode TUI re-imports that message's model whenever the
@@ -205,20 +205,34 @@ Under OpenCode 2 the plugin context replaces the client argument:
   subsequent requests with `ctx.session.switchModel`.
 - `ctx.session.hook("retry")` is the single classified failure entrance,
   replacing the `session.error` / `session.status` / `message.updated` event
-  paths. When OMR owns recovery (a chain exists and the exhaustion guard
-  will not suppress the replay) and the chain advanced, it approves exactly
-  one host retry at a short delay — the host re-drives the agent loop on the
-  session's switched model, which is the V2 replay. A subagent
-  short-circuit vetoes the host retry for the parent handoff. If a rate-limited
-  request reached an old model after a different admissible model was selected,
-  OMR keeps the child and leaves the host-approved retry unchanged. Other
-  outcomes leave OpenCode's retry policy standing. Content refusals, and
-  statusless transport failures whose message names no classified model error,
-  are not model-health signals: they write no cooldown, move no session, and
-  leave OpenCode's retry decision standing. Structured V2 subagent rate-limit
-  retries distinguish the failed model and attempt while deduplicating repeated
-  delivery of the same attempt.
-- `ctx.event.subscribe` maps V2 `session.text.delta`, `session.reasoning.delta`,
+  paths. When recovery advances the ladder, OMR approves one host retry at
+  250 ms. The host re-drives the agent loop on the switched model in the
+  same session and delivers the child's normal report to the parent.
+  A confirmed child with a ladder can recover even if Claude becomes
+  unavailable mid-request: the availability veto excludes Claude from the
+  selection. The root exhaustion guard is unchanged.
+  A late error cools the previous model, not the selected fallback. If the
+  selected fallback is still admissible, OMR keeps it and preserves an
+  approved host delay. OMR overrides a host veto for one attempt number per
+  left-behind model. An overlapping request with the same model and attempt
+  can retry on the selected fallback without extending the old model's
+  cooldown, advancing the ladder, or handing the child back. If the
+  selected fallback is no longer admissible, a distinct failure can move
+  the child to the next eligible rung or hand it back at exhaustion.
+  A child's retry signals deduplicate by model and attempt. OMR clears that
+  record, the veto overrides, and the handback flag on a new execution or
+  conversation context. A failure from the newly selected fallback can
+  advance within the session-wide dedup window. The root and V1 dedup rules
+  do not change.
+  A child also hands back when a parent pin it is still using fails or a
+  first-token timeout ends the turn. The V2 retry hook vetoes host retries
+  after handback.
+  Content refusals and statusless transport failures whose message names no
+  classified model error are not model-health signals. They write no
+  cooldown, move no session, and leave OpenCode's retry decision standing.
+- `ctx.event.subscribe` resets child retry state on `session.execution.started`
+  so compaction can recover before a conversation context hook runs. It maps
+  V2 `session.text.delta`, `session.reasoning.delta`,
   `session.tool.input.started`, `session.tool.called`, and
   `session.step.first-token` to TTFT clear and handles
   cleanup (`session.deleted`). V2 events are not fed into the failure

@@ -1336,12 +1336,20 @@ interface TypedFailureInput {
   attributedAgent?: string | null;
   // Bounded failure text supplies a reset boundary without changing attribution.
   errorText?: string;
-  nativeRetryApproved?: boolean;
   retryAttempt?: number;
 }
 
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function hasV2ChildLadder(ctx: PluginContext, state: SessionState): boolean {
+  return Boolean(
+    ctx.replayTail &&
+    state.isSubagent &&
+    state.agentName &&
+    ctx.chains.get(state.agentName)?.length,
+  );
 }
 
 // Suppressed-entrance recovery: the guard fired because the session's
@@ -1408,7 +1416,14 @@ async function handleFailureSignal(
   client: OrchestratorClient,
   input: TypedFailureInput,
 ): Promise<ReplayResult | undefined> {
-  if (shouldSuppressReplay(input.sessionId, ctx)) {
+  const state = ctx.store.sessions.get(input.sessionId);
+  const v2Retry = input.source === "v2_retry";
+  // A confirmed V2 child can move off Claude before a host retry. Let the
+  // normal availability veto select its next rung instead of aborting it.
+  if (
+    !(v2Retry && hasV2ChildLadder(ctx, state)) &&
+    shouldSuppressReplay(input.sessionId, ctx)
+  ) {
     await advancePastUnavailableRung(ctx, client, input.sessionId);
     return undefined;
   }
@@ -1445,25 +1460,13 @@ async function handleFailureSignal(
   }
 
   // Correlate failure copies by session, category, and available message ID.
-  // A V2 subagent rate limit with structured model and attempt collapses
-  // duplicate deliveries of that pair, but permits distinct attempts or models.
-  const isSubagent =
-    input.source === "v2_retry"
-      ? await detectSubagent(input.sessionId, client, ctx.store)
-      : undefined;
+  // A V2 child retry that names the model and attempt collapses repeated
+  // deliveries of that pair, but permits distinct attempts or models.
+  const isSubagent = v2Retry ? state.isSubagent === true : undefined;
   const scopedRetry =
-    isSubagent &&
-    input.category === "rate_limit" &&
-    input.failedModel &&
-    input.retryAttempt !== undefined;
+    isSubagent && input.failedModel && input.retryAttempt !== undefined;
   const familyKey = scopedRetry
-    ? JSON.stringify([
-        input.sessionId,
-        input.category,
-        messageId ?? null,
-        failedModel,
-        input.retryAttempt,
-      ])
+    ? JSON.stringify([input.sessionId, failedModel, input.retryAttempt])
     : `${input.sessionId}\u0000${input.category}\u0000${messageId ?? ""}`;
   const identity = {
     sessionId: input.sessionId,
@@ -1492,7 +1495,14 @@ async function handleFailureSignal(
     failedModel,
     duplicate,
   });
-  if (duplicate) return undefined;
+  // A concurrent request can reuse the same model and attempt. Let it
+  // retry on a healthy rung already selected, without replaying side effects.
+  if (
+    duplicate &&
+    !(scopedRetry && state.currentModel && state.currentModel !== failedModel)
+  ) {
+    return undefined;
+  }
 
   const agentName = await resolveAgentName(input.sessionId, client, ctx.store);
 
@@ -1528,10 +1538,10 @@ async function handleFailureSignal(
     });
   }
 
-  // The failure belongs to the session's own conversation call — existing
-  // recovery runs unchanged. Clear the turn's TTFT timer: the call it was
-  // armed for has terminated.
-  if (ctx.ttft.has(input.sessionId)) ctx.ttft.clear(input.sessionId);
+  // The session's own call terminated; clear the TTFT timer it armed.
+  if (!duplicate && ctx.ttft.has(input.sessionId)) {
+    ctx.ttft.clear(input.sessionId);
+  }
   const chain = agentName ? (ctx.chains.get(agentName) ?? []) : [];
   // Blocklist follows agent identity: unresolved identity leaves it inactive.
   const blocked = agentName ? ctx.blocked.get(agentName) : undefined;
@@ -1552,6 +1562,12 @@ async function handleFailureSignal(
     config: ctx.config,
     logger: ctx.logger,
     isSubagent: child,
+    keepSelectedOnly: duplicate,
+    failedModelPinned:
+      child &&
+      agentName !== null &&
+      ctx.primaryAgents.has(agentName) &&
+      !chain.includes(failedModel),
     failedModel,
     errorText: input.errorText,
     blocked,
@@ -1562,20 +1578,19 @@ async function handleFailureSignal(
       ) ?? undefined,
     familyVeto,
     replayTail: ctx.replayTail,
-    nativeRetryApproved: input.nativeRetryApproved,
     // Classified-failure dispatch is the only entrance that carries the
     // provider-reported boundary consumer: once per dedup-collapsed
     // quota_exhausted / rate_limit failure, never on a routing decision.
     quotaBoundary: ctx.quotaBoundary,
   });
-  // Subagent terminal handoff: the skip advanced the chain bookkeeping and
-  // cooled the failed model, but the child itself still sits in the host's
-  // retry loop with nothing serving it. Abort hands the parent Task wait a
-  // terminal cancellation immediately; the parent's replacement spawn starts
-  // on the redirected (healthy) rung via preemptive skip. The same applies
-  // when the chain is exhausted — nowhere left to roll means the child must
-  // fail fast rather than hang.
-  if (child && (result.subagentSkipped || result.error === "exhausted")) {
+  // Give the parent a terminal report when the child cannot use its ladder
+  // or has exhausted it. A continuing child needs neither notice nor abort.
+  if (
+    child &&
+    (result.subagentSkipped || result.error === "exhausted") &&
+    !(v2Retry && state.v2ChildHandedBack)
+  ) {
+    if (v2Retry) state.v2ChildHandedBack = true;
     // The notice reaches the parent as user-role input, so it carries the
     // classified category only, never provider-supplied error text.
     await abortSubagentSession(ctx, client, input.sessionId, "failure", {
@@ -2187,6 +2202,14 @@ export function narrowV2ContextEvent(
   return { sessionID, agent, model };
 }
 
+function resetV2ChildRetryState(ctx: PluginContext, sessionId: string): void {
+  const state = ctx.store.sessions.get(sessionId);
+  if (state.isSubagent !== true) return;
+  ctx.store.failures.clearSession(sessionId);
+  delete state.v2ChildHandedBack;
+  delete state.v2ChildVetoOverrides;
+}
+
 /**
  * handleV2Context adapts the V2 "context" hook (fires immediately before
  * each agent-loop model request) onto the shared chat.message pipeline:
@@ -2206,6 +2229,8 @@ export async function handleV2Context(
 ): Promise<void> {
   const event = narrowV2ContextEvent(raw);
   if (!event) return;
+  // The next conversation request can reuse a model and attempt number.
+  resetV2ChildRetryState(ctx, event.sessionID);
   const output = {
     message: {
       model: event.model
@@ -2269,19 +2294,17 @@ export function classifyV2RetryError(error: unknown): ErrorCategory | null {
 /**
  * handleV2RetrySignal is the V2 failure entrance. Sequence: classify the
  * typed error; run the shared handleFailureSignal (cooldowns, dedup,
- * subagent short-circuit, and the switchModel replay tail); then decide the
+ * child handoff, and the switchModel replay tail); then decide the
  * host retry from the outcome:
  *
- *   - chain advanced (success, not a subagent): approve exactly one host
- *     retry at a short delay — the host re-drives the agent loop on the
- *     session's switched model, which IS the V2 replay. Verified against
- *     opencode v2.0.14: a veto leaves nobody retrying, and
- *     interrupt({resume:true}) does not re-drive a settled turn.
- *   - subagent short-circuit: the child was aborted so its parent can
- *     respawn it — veto the host retry.
- *   - already-selected healthy V2 child: leave the host-approved retry intact.
- *   - anything else (exhausted, suppressed, duplicate, no chain): leave the
- *     host's own retry decision untouched.
+ *   - chain advanced: approve one host retry on the session's switched model.
+ *   - already-selected healthy child: preserve an approved delay, or override
+ *     vetoes for one attempt per left-behind model until the next execution
+ *     start or context hook.
+ *   - child handed back after a skip or exhaustion: veto the host retry.
+ *   - anything else: leave the host's decision intact. In particular, if
+ *     switchModel rejects and the host vetoed the retry, the host ends the
+ *     child's turn with its own error instead of OMR cancelling the child.
  */
 export async function handleV2RetrySignal(
   ctx: PluginContext,
@@ -2294,6 +2317,11 @@ export async function handleV2RetrySignal(
       ? raw.sessionID
       : undefined;
   if (!sessionId) return;
+  const state = ctx.store.sessions.get(sessionId);
+  if (state.v2ChildHandedBack) {
+    raw.decision = { retry: false };
+    return;
+  }
   const errorRaw = isRecord(raw.error) ? raw.error : undefined;
   const category = classifyV2RetryError(errorRaw);
   if (!category) {
@@ -2311,14 +2339,13 @@ export async function handleV2RetrySignal(
     typeof raw.agent === "string" && raw.agent.trim().length > 0
       ? raw.agent
       : undefined;
-  let ownsRecovery = false;
-  if (agent) {
-    ctx.store.sessions.get(sessionId).agentName = agent;
-    const chain = ctx.chains.get(agent) ?? [];
-    if (chain.length > 0 && !shouldSuppressReplay(sessionId, ctx)) {
-      ownsRecovery = true;
-    }
-  }
+  if (agent) state.agentName = agent;
+  await detectSubagent(sessionId, client, ctx.store);
+  const ownsRecovery =
+    hasV2ChildLadder(ctx, state) ||
+    (agent &&
+      ctx.chains.get(agent)?.length &&
+      !shouldSuppressReplay(sessionId, ctx));
 
   // The retry event names the model that failed — attribute the cooldown to
   // it directly instead of falling back to session state. The attempt
@@ -2331,6 +2358,10 @@ export async function handleV2RetrySignal(
     typeof modelRaw?.id === "string" &&
     modelRaw.id.length > 0
       ? (`${modelRaw.providerID}/${modelRaw.id}` as ModelKey)
+      : undefined;
+  const retryAttempt =
+    Number.isSafeInteger(raw.attempt) && (raw.attempt as number) > 0
+      ? (raw.attempt as number)
       : undefined;
 
   const fingerprint = JSON.stringify({
@@ -2347,24 +2378,27 @@ export async function handleV2RetrySignal(
     fingerprint,
     failedModel,
     errorText: bounded(errorRaw?.message, 1024) ?? undefined,
-    nativeRetryApproved:
-      failedModel !== undefined &&
-      Number.isSafeInteger(raw.attempt) &&
-      (raw.attempt as number) > 0 &&
-      isRecord(raw.decision) &&
-      raw.decision.retry === true,
-    retryAttempt:
-      Number.isSafeInteger(raw.attempt) && (raw.attempt as number) > 0
-        ? (raw.attempt as number)
-        : undefined,
+    retryAttempt,
   });
 
-  if (!ownsRecovery) return;
-  if (result?.success && !result.subagentSkipped && !result.subagentKept) {
-    (raw as { decision?: unknown }).decision = { retry: true, delay: 250 };
-  } else if (result?.subagentSkipped) {
-    (raw as { decision?: unknown }).decision = { retry: false };
+  if (state.v2ChildHandedBack) {
+    raw.decision = { retry: false };
+    return;
   }
+  if (!ownsRecovery || !result?.success) return;
+  if (result.subagentKept) {
+    if (isRecord(raw.decision) && raw.decision.retry === true) return;
+    // Compaction may retry its prepared request without a context hook or
+    // model switch. Another request may reuse that attempt number, but
+    // do not override vetoes for any later attempt on the old model.
+    const oldModel = result.cooldownTarget;
+    if (!oldModel || retryAttempt === undefined) return;
+    const overridden = (state.v2ChildVetoOverrides ??= new Map());
+    const allowedAttempt = overridden.get(oldModel);
+    if (allowedAttempt !== undefined && allowedAttempt !== retryAttempt) return;
+    overridden.set(oldModel, retryAttempt);
+  }
+  raw.decision = { retry: true, delay: 250 };
 }
 
 // V2 stream events that end a round, each carrying data.sessionID: the
@@ -2505,6 +2539,17 @@ async function consumeV2Events(
   }
   try {
     for await (const raw of stream as AsyncIterable<unknown>) {
+      if (
+        isRecord(raw) &&
+        raw.type === "session.execution.started" &&
+        isRecord(raw.data) &&
+        typeof raw.data.sessionID === "string" &&
+        raw.data.sessionID.length > 0
+      ) {
+        // A new execution can start with compaction before any context hook.
+        resetV2ChildRetryState(ctx, raw.data.sessionID);
+        continue;
+      }
       const event = normalizeV2Event(raw);
       if (!event) continue;
       // TTFT clear (first assistant output, round end, deletion) and

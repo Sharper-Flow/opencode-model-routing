@@ -4,7 +4,10 @@
 import type { QuotaBoundaryResolver } from "../availability/quota-state.ts";
 import { parseMessageResetBoundary } from "../detection/reset-boundary.ts";
 import type { Logger } from "../logging/logger.ts";
-import { resolveFallbackModel } from "../resolution/fallback-resolver.ts";
+import {
+  isModelAdmissible,
+  resolveFallbackModel,
+} from "../resolution/fallback-resolver.ts";
 import type { SessionState } from "../state/session-state.ts";
 import type { FallbackStore } from "../state/store.ts";
 import type {
@@ -29,10 +32,7 @@ export interface OrchestratorClient {
     abort(args: unknown): Promise<unknown>;
     synthetic?(args: unknown): Promise<unknown>;
     prompt(args: unknown): Promise<unknown>;
-    // session.get is used to detect subagent sessions (presence of
-    // parentID) so the orchestrator can short-circuit recovery for
-    // sessions whose cancel events propagate terminally to the parent
-    // Task tool. Returns the session info envelope; callers unwrap.
+    // Detect child sessions from parentID in the session info envelope.
     get(args: unknown): Promise<unknown>;
   };
 }
@@ -74,16 +74,14 @@ export interface AttemptFallbackArgs {
   logger: Logger;
   // sleepMs is a test seam — production passes undefined and uses setTimeout.
   sleepMs?: (ms: number) => Promise<void>;
-  // When true, the session is a subagent (child of another session via
-  // parentID). Subagent sessions are observed by the parent's Task tool,
-  // which treats any cancel event (including the auto-cancel OpenCode
-  // emits on stream error) as terminal — so the abort→prompt
-  // recovery sequence is wasted work: the parent will already have
-  // declared the task failed and spawned a replacement. Instead, just
-  // mark the model unhealthy (so the replacement spawn gets preemptively
-  // redirected to the next healthy chain entry via chat.message) and
-  // return without recovering.
+  // A V1 child cannot recover by aborting and re-prompting: its parent
+  // observes the cancellation as terminal. V2 can switch before the host retry.
   isSubagent?: boolean;
+  // The failed model was a parent pin outside the child's configured ladder.
+  failedModelPinned?: boolean;
+  // A repeated V2 retry can use an already selected rung, but it cannot
+  // cool a model, spend another rung, or hand the child back.
+  keepSelectedOnly?: boolean;
   // When true, the failure belongs to a different agent than the session's
   // tracked agent (the compaction case): cool the failing model under
   // existing category rules and stop. No chain resolution, no replay tail,
@@ -128,8 +126,6 @@ export interface AttemptFallbackArgs {
   // Host-specific replay tail (see ReplayTail). Undefined → the V1
   // abort → wait → prompt sequence runs.
   replayTail?: ReplayTail;
-  // Only a V2 retry already approved by the host can continue this child.
-  nativeRetryApproved?: boolean;
   // Error text carried by the failing signal (bounded provider message plus
   // responseBody, or the session.status retry text). For quota_exhausted /
   // rate_limit failures whose provider-cache lookup yields no boundary, a
@@ -320,28 +316,8 @@ function commitFallbackSuccess(
 }
 
 /**
- * A successful V2 selection records the selected model in lastServedModel.
- * That records host selection, not proof of a wire dispatch.
- */
-function servingAnotherHealthyModel(
-  args: AttemptFallbackArgs,
-  next: ModelKey | null,
-): boolean {
-  const state = args.store.sessions.get(args.sessionId);
-  const failed = args.failedModel ?? null;
-  const serving = state.currentModel;
-  if (
-    failed === null ||
-    serving === null ||
-    serving === failed ||
-    state.lastServedModel !== serving
-  )
-    return false;
-  return serving === next;
-}
-
-/**
- * attemptFallback executes the abort→wait→prompt sequence. Returns
+ * attemptFallback hands back a child, switches the V2 model, or
+ * executes the V1 abort→wait→prompt sequence. Returns
  * structured ReplayResult — never throws. All error paths log + release
  * the lock + return success:false with an error message.
  */
@@ -357,13 +333,36 @@ export async function attemptFallback(
   }
 
   try {
-    if (store.sessions.isInDedupWindow(sessionId, config.dedupWindowMs)) {
+    const state = store.sessions.get(sessionId);
+    const current = state.currentModel;
+    // Retry-hook identity deduplicates V2 child deliveries. A selected
+    // child rung can recover inside the session-wide window. lastServedModel
+    // records a host selection, not proof of which model sent the request.
+    const selectedChildModel =
+      args.isSubagent &&
+      args.replayTail &&
+      reason !== "ttft_timeout" &&
+      args.failedModel &&
+      current &&
+      state.lastServedModel === current &&
+      chain.includes(current)
+        ? current
+        : null;
+    const childLeftFailedModel =
+      selectedChildModel !== null && selectedChildModel !== args.failedModel;
+    const handBackChild =
+      args.isSubagent &&
+      (!args.replayTail ||
+        reason === "ttft_timeout" ||
+        (args.failedModelPinned && !childLeftFailedModel));
+    if (
+      !selectedChildModel &&
+      store.sessions.isInDedupWindow(sessionId, config.dedupWindowMs)
+    ) {
       logger.debug("fallback.skipped.dedup", { sessionId, reason });
       return { success: false, error: "dedup window" };
     }
 
-    const state = store.sessions.get(sessionId);
-    const current = state.currentModel;
     let messages: unknown[] | undefined;
     // A queued timeout can outlive the turn it watched. Inspect the current
     // replay target BEFORE cooling a model or aborting a healthy native task.
@@ -435,14 +434,16 @@ export async function attemptFallback(
     // fallback. The exhausted path needs it too: the failed model stays
     // benched for every OTHER session sharing it (the cooldown store is
     // cross-session), so sibling lanes do not each rediscover the death.
-    const cooldownMs = await resolveCooldownMs(
-      config,
-      reason,
-      cooldownTarget,
-      args.quotaBoundary,
-      args.errorText,
-    );
-    if (cooldownTarget) {
+    const cooldownMs = args.keepSelectedOnly
+      ? undefined
+      : await resolveCooldownMs(
+          config,
+          reason,
+          cooldownTarget,
+          args.quotaBoundary,
+          args.errorText,
+        );
+    if (cooldownTarget && cooldownMs !== undefined) {
       // KD8 (validator finding #3): await cooldown persist settle before
       // dispatching the replacement spawn (or returning from any
       // short-circuit below). Sibling processes that observe the same failure
@@ -453,6 +454,39 @@ export async function attemptFallback(
       // rejects (fail-open per C1), so this await cannot throw.
       await store.health.cooldown(cooldownTarget, cooldownMs, reason);
     }
+
+    // A late error stays on the selected rung only if that rung is still
+    // admissible. Otherwise normal recovery resolves the next eligible rung,
+    // still attributing the failure and its cooldown to the old model.
+    if (
+      childLeftFailedModel &&
+      isModelAdmissible(
+        selectedChildModel,
+        store.health,
+        args.blocked,
+        args.unavailableVeto,
+        args.familyVeto,
+      )
+    ) {
+      if (!args.keepSelectedOnly) {
+        logger.info("fallback.subagent_kept", {
+          sessionId,
+          serving: selectedChildModel,
+          failedModel: cooldownTarget,
+          reason,
+          cooldownMs,
+        });
+      }
+      return {
+        success: true,
+        fallbackModel: selectedChildModel,
+        fromModel: cooldownTarget,
+        subagentKept: true,
+        cooldownTarget,
+        cooldownMs,
+      };
+    }
+    if (args.keepSelectedOnly) return { success: false, error: "duplicate" };
 
     const next = resolveFallbackModel(
       cooldownTarget,
@@ -481,39 +515,9 @@ export async function attemptFallback(
       return { success: false, error: "exhausted", cooldownTarget, cooldownMs };
     }
 
-    // Subagent short-circuit: mark unhealthy and exit without recovering.
-    // The parent Task tool observes the stream-error cancel as terminal
-    // regardless of what OMR does here, so abort→prompt would be
-    // orphaned work. Marking the model unhealthy with the category-aware
-    // cooldown ensures the parent's replacement spawn hits preemptive
-    // redirect on chat.message and starts cleanly on the fallback model.
-    //
-    // V2 can keep a child when the host approved its retry and has already
-    // selected a different, admissible model. The failed request may still
-    // have reached the old model; leave the host retry decision unchanged.
-    if (
-      args.isSubagent &&
-      args.nativeRetryApproved &&
-      reason === "rate_limit" &&
-      servingAnotherHealthyModel(args, next)
-    ) {
-      logger.info("fallback.subagent_kept", {
-        sessionId,
-        serving: state.currentModel,
-        failedModel: cooldownTarget,
-        reason,
-        cooldownMs,
-      });
-      return {
-        success: true,
-        fallbackModel: next,
-        fromModel: cooldownTarget,
-        subagentKept: true,
-        cooldownTarget,
-        cooldownMs,
-      };
-    }
-    if (args.isSubagent) {
+    // V1 cancellation and V2 first-token interrupts end the child's turn.
+    // A failed off-ladder parent pin must not switch to the child's ladder.
+    if (handBackChild) {
       logger.info("fallback.subagent_skip", {
         sessionId,
         from: cooldownTarget,
@@ -567,11 +571,12 @@ export async function attemptFallback(
       );
       logger.info("fallback.success", {
         sessionId,
-        from: current,
+        from: args.isSubagent ? cooldownTarget : current,
         to: next,
         reason,
         depth: state.fallbackDepth,
         agent: state.agentName ?? null,
+        ...(args.isSubagent ? { subagent: true } : {}),
       });
       return { success: true, fallbackModel: next, fromModel: current };
     }

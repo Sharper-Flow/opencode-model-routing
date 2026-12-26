@@ -85,19 +85,18 @@ retry-hook advance, subagent model override + short-circuit, TTFT abort);
   documented expanded form uses `{providerID, model, variant}` keys — a
   different shape that was not the probed one). The omr writer keeps the
   documented string form: effective under V1, the subagent's model under V2.
-  The subagent path is verified live by scripts/e2e-v2-runtime.sh, whose
-  fixture anchors the failing chain head via `agents.reviewer.model` alone
-  (re-verified @ v2.3.2, 2026-11-21: the subagent request reached the
-  configured failing provider, and the short-circuit handed the child back
-  with no in-place replay).
-  Run A of `scripts/e2e-v2-runtime.sh` also asserts that the parent receives a
-  `ctx.session.synthetic` notice before the cancelled report.
+  The subagent model override was verified live on v2.3.2 (2026-11-21):
+  the request reached the failing provider configured solely through
+  `agents.reviewer.model`.
+  Run A in [the runtime fixture](../scripts/e2e-v2-runtime.sh) tests that
+  the original child continues onto the fallback, preserves its completed
+  tool effect, and reports once. The exhausted-ladder run checks that the
+  parent receives the synthetic notice before the cancelled report.
   Verified live on 2026-11-27 with OpenCode v2.3.2: the parent request carried
   the notice before the cancelled report.
   Verified live on 2026-11-27 with OpenCode v2.4.1: the notice preceded the
-  cancelled report using `OMR_V2_BIN` with the installed host binary and a
-  scratch copy of the script with its version pin overridden; the committed
-  script still pins v2.3.2.
+  cancelled report using the installed host binary. The fixture defaults to
+  v2.3.2 and accepts a different version via `OMR_V2_VERSION` and `OMR_V2_BIN`.
   With its default resume setting, `session.synthetic` does not wait for the parent's turn (read from the
   installed v2.4.1 host bundle, 2026-11-27): `Session.synthetic` looks up the
   session, admits the item to its inbox with default `steer` delivery, then
