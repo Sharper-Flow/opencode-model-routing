@@ -206,18 +206,22 @@ Under OpenCode 2 the plugin context replaces the client argument:
 - `ctx.session.hook("retry")` is the single classified failure entrance,
   replacing the `session.error` / `session.status` / `message.updated` event
   paths. When OMR owns recovery (a chain exists and the exhaustion guard
-  will not suppress the replay) and the chain advanced, it approves exactly
-  one host retry at a short delay — the host re-drives the agent loop on the
-  session's switched model, which is the V2 replay. A subagent
-  short-circuit vetoes the host retry for the parent handoff. If a rate-limited
-  request reached an old model after a different admissible model was selected,
-  OMR keeps the child and leaves the host-approved retry unchanged. Other
-  outcomes leave OpenCode's retry policy standing. Content refusals, and
-  statusless transport failures whose message names no classified model error,
-  are not model-health signals: they write no cooldown, move no session, and
-  leave OpenCode's retry decision standing. Structured V2 subagent rate-limit
-  retries distinguish the failed model and attempt while deduplicating repeated
-  delivery of the same attempt.
+  will not suppress the replay) and the chain advanced, it approves one host
+  retry at a short delay. The host re-drives the agent loop on the session's
+  switched model. The child remains in the same session, so the host delivers
+  its normal report to the parent.
+  A late error from the previous model cools that model, not the selected
+  fallback. If the selected fallback is still admissible, OMR keeps it and
+  preserves an approved host retry's delay, or approves a short retry if the
+  host vetoed one. A child's retry signal that names a model and an attempt
+  deduplicates repeated deliveries of that failure. A failure from the newly
+  selected fallback can advance within the session-wide dedup window. The
+  root and V1 dedup rules do not change.
+  A child hands back on an off-ladder parent pin failure, a first-token
+  timeout, or an exhausted ladder (no eligible model or the depth cap).
+  Content refusals and statusless transport failures whose message names no
+  classified model error are not model-health signals. They write no
+  cooldown, move no session, and leave OpenCode's retry decision standing.
 - `ctx.event.subscribe` maps V2 `session.text.delta`, `session.reasoning.delta`,
   `session.tool.input.started`, `session.tool.called`, and
   `session.step.first-token` to TTFT clear and handles

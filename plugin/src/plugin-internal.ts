@@ -1336,7 +1336,6 @@ interface TypedFailureInput {
   attributedAgent?: string | null;
   // Bounded failure text supplies a reset boundary without changing attribution.
   errorText?: string;
-  nativeRetryApproved?: boolean;
   retryAttempt?: number;
 }
 
@@ -1445,22 +1444,19 @@ async function handleFailureSignal(
   }
 
   // Correlate failure copies by session, category, and available message ID.
-  // A V2 subagent rate limit with structured model and attempt collapses
-  // duplicate deliveries of that pair, but permits distinct attempts or models.
+  // A V2 child retry that names the model and attempt collapses repeated
+  // deliveries of that pair, but permits distinct attempts or models.
   const isSubagent =
     input.source === "v2_retry"
       ? await detectSubagent(input.sessionId, client, ctx.store)
       : undefined;
   const scopedRetry =
     isSubagent &&
-    input.category === "rate_limit" &&
     input.failedModel &&
     input.retryAttempt !== undefined;
   const familyKey = scopedRetry
     ? JSON.stringify([
         input.sessionId,
-        input.category,
-        messageId ?? null,
         failedModel,
         input.retryAttempt,
       ])
@@ -1528,9 +1524,7 @@ async function handleFailureSignal(
     });
   }
 
-  // The failure belongs to the session's own conversation call — existing
-  // recovery runs unchanged. Clear the turn's TTFT timer: the call it was
-  // armed for has terminated.
+  // The session's own call terminated; clear the TTFT timer it armed.
   if (ctx.ttft.has(input.sessionId)) ctx.ttft.clear(input.sessionId);
   const chain = agentName ? (ctx.chains.get(agentName) ?? []) : [];
   // Blocklist follows agent identity: unresolved identity leaves it inactive.
@@ -1552,6 +1546,11 @@ async function handleFailureSignal(
     config: ctx.config,
     logger: ctx.logger,
     isSubagent: child,
+    failedModelPinned:
+      child &&
+      agentName !== null &&
+      ctx.primaryAgents.has(agentName) &&
+      !chain.includes(failedModel),
     failedModel,
     errorText: input.errorText,
     blocked,
@@ -1562,19 +1561,13 @@ async function handleFailureSignal(
       ) ?? undefined,
     familyVeto,
     replayTail: ctx.replayTail,
-    nativeRetryApproved: input.nativeRetryApproved,
     // Classified-failure dispatch is the only entrance that carries the
     // provider-reported boundary consumer: once per dedup-collapsed
     // quota_exhausted / rate_limit failure, never on a routing decision.
     quotaBoundary: ctx.quotaBoundary,
   });
-  // Subagent terminal handoff: the skip advanced the chain bookkeeping and
-  // cooled the failed model, but the child itself still sits in the host's
-  // retry loop with nothing serving it. Abort hands the parent Task wait a
-  // terminal cancellation immediately; the parent's replacement spawn starts
-  // on the redirected (healthy) rung via preemptive skip. The same applies
-  // when the chain is exhausted — nowhere left to roll means the child must
-  // fail fast rather than hang.
+  // Give the parent a terminal report when the child cannot use its ladder
+  // or has exhausted it. A continuing child needs neither notice nor abort.
   if (child && (result.subagentSkipped || result.error === "exhausted")) {
     // The notice reaches the parent as user-role input, so it carries the
     // classified category only, never provider-supplied error text.
@@ -2269,19 +2262,16 @@ export function classifyV2RetryError(error: unknown): ErrorCategory | null {
 /**
  * handleV2RetrySignal is the V2 failure entrance. Sequence: classify the
  * typed error; run the shared handleFailureSignal (cooldowns, dedup,
- * subagent short-circuit, and the switchModel replay tail); then decide the
+ * child handoff, and the switchModel replay tail); then decide the
  * host retry from the outcome:
  *
- *   - chain advanced (success, not a subagent): approve exactly one host
- *     retry at a short delay — the host re-drives the agent loop on the
- *     session's switched model, which IS the V2 replay. Verified against
- *     opencode v2.0.14: a veto leaves nobody retrying, and
- *     interrupt({resume:true}) does not re-drive a settled turn.
- *   - subagent short-circuit: the child was aborted so its parent can
- *     respawn it — veto the host retry.
- *   - already-selected healthy V2 child: leave the host-approved retry intact.
- *   - anything else (exhausted, suppressed, duplicate, no chain): leave the
- *     host's own retry decision untouched.
+ *   - chain advanced: approve one host retry on the session's switched model.
+ *   - already-selected healthy child: preserve an approved delay, or approve
+ *     one retry on the selected model if the host vetoed the retry.
+ *   - child handed back after a skip: veto the host retry.
+ *   - anything else: leave the host's decision intact. In particular, if
+ *     switchModel rejects and the host vetoed the retry, the host ends the
+ *     child's turn with its own error instead of OMR cancelling the child.
  */
 export async function handleV2RetrySignal(
   ctx: PluginContext,
@@ -2347,12 +2337,6 @@ export async function handleV2RetrySignal(
     fingerprint,
     failedModel,
     errorText: bounded(errorRaw?.message, 1024) ?? undefined,
-    nativeRetryApproved:
-      failedModel !== undefined &&
-      Number.isSafeInteger(raw.attempt) &&
-      (raw.attempt as number) > 0 &&
-      isRecord(raw.decision) &&
-      raw.decision.retry === true,
     retryAttempt:
       Number.isSafeInteger(raw.attempt) && (raw.attempt as number) > 0
         ? (raw.attempt as number)
@@ -2360,7 +2344,12 @@ export async function handleV2RetrySignal(
   });
 
   if (!ownsRecovery) return;
-  if (result?.success && !result.subagentSkipped && !result.subagentKept) {
+  const hostApproved = isRecord(raw.decision) && raw.decision.retry === true;
+  if (
+    result?.success &&
+    !result.subagentSkipped &&
+    !(result.subagentKept && hostApproved)
+  ) {
     (raw as { decision?: unknown }).decision = { retry: true, delay: 250 };
   } else if (result?.subagentSkipped) {
     (raw as { decision?: unknown }).decision = { retry: false };

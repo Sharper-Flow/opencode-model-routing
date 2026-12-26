@@ -369,6 +369,10 @@ test("two handoffs of the same child receive distinct ids", async () => {
   }
 });
 
+function setupNoticeV2Plugin(host: unknown) {
+  return setupV2Plugin(host, { quotaBoundary: async () => null });
+}
+
 function v2Fixture() {
   const calls: Array<{ method: string; args: unknown }> = [];
   const hooks = new Map<string, (event: unknown) => unknown>();
@@ -414,9 +418,9 @@ test("V2 adapter maps synthetic envelope to flat host input", async () => {
   ]);
 });
 
-test("V2 retry hook posts to parent before interrupting child", async () => {
+test("V2 rate limit continues the child without a notice or interrupt", async () => {
   const { session, calls, hooks } = v2Fixture();
-  const cleanup = await setupV2Plugin({
+  const cleanup = await setupNoticeV2Plugin({
     session,
     options: { agents: { scout: { fallback_models: ["a/one", "b/two"] } } },
   });
@@ -426,30 +430,22 @@ test("V2 retry hook posts to parent before interrupting child", async () => {
       agent: "scout",
       model: { providerID: "a", id: "one" },
     });
-    await hooks.get("retry")?.({
+    const retry = {
       sessionID: "child",
       agent: "scout",
       model: { providerID: "a", id: "one" },
       error: { type: "APIError", status: 429, message },
       attempt: 1,
       decision: { retry: true, delay: 1000 },
-    });
-    const handoff = calls.filter((call) =>
-      ["synthetic", "interrupt"].includes(call.method),
-    );
-    expect(handoff.map((call) => call.method)).toEqual([
-      "synthetic",
-      "interrupt",
+    };
+    await hooks.get("retry")?.(retry);
+    expect(retry.decision).toEqual({ retry: true, delay: 250 });
+    expect(calls).toEqual([
+      {
+        method: "switchModel",
+        args: { sessionID: "child", model: { providerID: "b", id: "two" } },
+      },
     ]);
-    expect(handoff[0]?.args).toMatchObject({
-      sessionID: "parent",
-      resume: false,
-      text: expect.stringContaining(
-        "OpenCode Model Routing is requesting cancellation of subagent session",
-      ),
-    });
-    expect(JSON.stringify(handoff[0]?.args)).not.toContain(message);
-    expect(handoff[1]?.args).toEqual({ sessionID: "child", resume: false });
   } finally {
     cleanup?.();
   }
@@ -457,7 +453,7 @@ test("V2 retry hook posts to parent before interrupting child", async () => {
 
 test("V2 transport retry leaves the helper and other sessions on their model", async () => {
   const { session, calls, hooks } = v2Fixture();
-  const cleanup = await setupV2Plugin({
+  const cleanup = await setupNoticeV2Plugin({
     session,
     options: { agents: { scout: { fallback_models: ["a/one", "b/two"] } } },
   });
@@ -489,7 +485,7 @@ test("V2 transport retry leaves the helper and other sessions on their model", a
 
 test("V2 typed content refusal leaves the helper and other sessions on their model", async () => {
   const { session, calls, hooks } = v2Fixture();
-  const cleanup = await setupV2Plugin({
+  const cleanup = await setupNoticeV2Plugin({
     session,
     options: { agents: { scout: { fallback_models: ["a/one", "b/two"] } } },
   });
@@ -522,7 +518,7 @@ test("V2 typed content refusal leaves the helper and other sessions on their mod
 
 test("V2 relaunch keeps the helper when the failure came from a model it was already redirected off", async () => {
   const { session, calls, hooks } = v2Fixture();
-  const cleanup = await setupV2Plugin({
+  const cleanup = await setupNoticeV2Plugin({
     session,
     options: {
       agents: {
@@ -543,6 +539,7 @@ test("V2 relaunch keeps the helper when the failure came from a model it was alr
       attempt: 1,
       decision: { retry: true, delay: 1000 },
     });
+    calls.length = 0;
     await hooks.get("context")?.({
       sessionID: "child",
       agent: "scout",
@@ -579,9 +576,222 @@ test("V2 relaunch keeps the helper when the failure came from a model it was alr
   }
 });
 
+test("V2 late quota failure keeps the selected healthy model and overrides the host veto", async () => {
+  const { session, calls, hooks } = v2Fixture();
+  const cleanup = await setupNoticeV2Plugin({
+    session,
+    options: {
+      agents: {
+        scout: {
+          fallback_models: ["zai/glm", "minimax/flash", "other/three"],
+        },
+      },
+    },
+  });
+  try {
+    // Cool the primary in another session so context selects the next rung.
+    await hooks.get("retry")?.({
+      sessionID: "first",
+      agent: "scout",
+      model: { providerID: "zai", id: "glm" },
+      error: { type: "provider.rate-limit", status: 429, message },
+      attempt: 1,
+      decision: { retry: true, delay: 1000 },
+    });
+    calls.length = 0;
+    await hooks.get("context")?.({
+      sessionID: "child",
+      agent: "scout",
+      model: { providerID: "zai", id: "glm" },
+    });
+    expect(calls.filter((call) => call.method === "switchModel")).toEqual([
+      {
+        method: "switchModel",
+        args: {
+          sessionID: "child",
+          model: { providerID: "minimax", id: "flash" },
+        },
+      },
+    ]);
+    calls.length = 0;
+
+    // A request prepared before the switch still reached the primary; the
+    // retry hook names it despite the session's healthy fallback selection.
+    const retry = {
+      sessionID: "child",
+      agent: "scout",
+      model: { providerID: "zai", id: "glm" },
+      error: {
+        type: "APIError",
+        status: 429,
+        message: "The usage limit has been reached",
+      },
+      attempt: 2,
+      decision: { retry: false },
+    };
+    await hooks.get("retry")?.(retry);
+
+    expect(retry.decision).toEqual({ retry: true, delay: 250 });
+    await hooks.get("context")?.({
+      sessionID: "other",
+      agent: "scout",
+      model: { providerID: "minimax", id: "flash" },
+    });
+    // No redundant switch, no handback, and the selected model still serves.
+    expect(calls).toEqual([]);
+  } finally {
+    cleanup?.();
+  }
+});
+
+const quotaError = {
+  type: "APIError",
+  status: 429,
+  message: "The usage limit has been reached",
+};
+const authError = {
+  type: "APIError",
+  status: 401,
+  message: "Unauthorized",
+};
+
+for (const [category, error] of [
+  ["quota", quotaError],
+  ["auth", authError],
+] as const) {
+  test(`V2 child continues after a second ${category} failure inside the dedup window`, async () => {
+    const { session, calls, hooks } = v2Fixture();
+    const cleanup = await setupNoticeV2Plugin({
+      session,
+      options: {
+        agents: {
+          scout: { fallback_models: ["a/one", "b/two", "c/three"] },
+        },
+      },
+    });
+    const start = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    const retry = hooks.get("retry")!;
+    try {
+      const first = {
+        sessionID: "child",
+        agent: "scout",
+        model: { providerID: "a", id: "one" },
+        error,
+        attempt: 1,
+        decision: { retry: false },
+      };
+      await retry(first);
+      expect(first.decision).toEqual({ retry: true, delay: 250 });
+
+      clock.mockReturnValue(start + 250);
+      const duplicate = {
+        ...first,
+        error: { ...error, message: `${error.message}.` },
+        decision: { retry: false },
+      };
+      await retry(duplicate);
+      expect(duplicate.decision).toEqual({ retry: false });
+      expect(calls).toEqual([
+        {
+          method: "switchModel",
+          args: { sessionID: "child", model: { providerID: "b", id: "two" } },
+        },
+      ]);
+
+      const second = {
+        ...first,
+        model: { providerID: "b", id: "two" },
+        attempt: 2,
+        decision: { retry: false },
+      };
+      await retry(second);
+      expect(second.decision).toEqual({ retry: true, delay: 250 });
+      expect(calls).toEqual([
+        {
+          method: "switchModel",
+          args: { sessionID: "child", model: { providerID: "b", id: "two" } },
+        },
+        {
+          method: "switchModel",
+          args: { sessionID: "child", model: { providerID: "c", id: "three" } },
+        },
+      ]);
+    } finally {
+      clock.mockRestore();
+      cleanup?.();
+    }
+  });
+}
+
+test.each([
+  {
+    host: "vetoes",
+    decision: { retry: false },
+    expected: { retry: true, delay: 250 },
+  },
+  {
+    host: "approves",
+    decision: { retry: true, delay: 1375 },
+    expected: { retry: true, delay: 1375 },
+  },
+])(
+  "V2 late quota inside the dedup window stays on the fallback when the host $host",
+  async ({ decision, expected }) => {
+    const { session, calls, hooks } = v2Fixture();
+    const cleanup = await setupNoticeV2Plugin({
+      session,
+      options: {
+        agents: {
+          scout: { fallback_models: ["a/one", "b/two", "c/three"] },
+        },
+      },
+    });
+    const start = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    const retry = hooks.get("retry")!;
+    try {
+      const first = {
+        sessionID: "child",
+        agent: "scout",
+        model: { providerID: "a", id: "one" },
+        error: { type: "provider.rate-limit", status: 429, message },
+        attempt: 1,
+        decision: { retry: false },
+      };
+      await retry(first);
+      expect(first.decision).toEqual({ retry: true, delay: 250 });
+
+      clock.mockReturnValue(start + 250);
+      const late = {
+        ...first,
+        error: quotaError,
+        attempt: 2,
+        decision: { ...decision },
+      };
+      await retry(late);
+      expect(late.decision).toEqual(expected);
+      await hooks.get("context")?.({
+        sessionID: "other",
+        agent: "scout",
+        model: { providerID: "b", id: "two" },
+      });
+      expect(calls).toEqual([
+        {
+          method: "switchModel",
+          args: { sessionID: "child", model: { providerID: "b", id: "two" } },
+        },
+      ]);
+    } finally {
+      clock.mockRestore();
+      cleanup?.();
+    }
+  },
+);
+
 test("V2 child keeps a cooling parent pin and hands back only on the pin's own failure", async () => {
   const { session, calls, hooks } = v2Fixture();
-  const cleanup = await setupV2Plugin({
+  const cleanup = await setupNoticeV2Plugin({
     session,
     agent: {
       get: async () => ({ data: { model: { providerID: "zai", id: "glm" } } }),
@@ -630,9 +840,9 @@ test("V2 child keeps a cooling parent pin and hands back only on the pin's own f
   }
 });
 
-test("V2 child collapses repeated non-rate-limit failures without an event agent", async () => {
+test("V2 child hands back once on repeated exhaustion without an event agent", async () => {
   const { session, calls, hooks } = v2Fixture();
-  const cleanup = await setupV2Plugin({
+  const cleanup = await setupNoticeV2Plugin({
     session,
     options: {
       agents: { scout: { fallback_models: ["a/one"] } },
@@ -647,7 +857,7 @@ test("V2 child collapses repeated non-rate-limit failures without an event agent
       decision: { retry: true, delay: 1000 },
     };
     await hooks.get("retry")?.(event);
-    await hooks.get("retry")?.({ ...event, attempt: 2 });
+    await hooks.get("retry")?.({ ...event });
     expect(calls.filter((call) => call.method === "synthetic")).toHaveLength(1);
     expect(calls.filter((call) => call.method === "interrupt")).toHaveLength(1);
   } finally {
@@ -655,149 +865,187 @@ test("V2 child collapses repeated non-rate-limit failures without an event agent
   }
 });
 
-for (const nextAttempt of [2, 3]) {
-  test(`V2 child hands back a rate-limited fallback once on terminal attempt ${nextAttempt}`, async () => {
+test.each([1, 2])(
+  "V2 child continues past a failed fallback (attempt %i) until exhaustion",
+  async (secondAttempt) => {
     const { session, calls, hooks } = v2Fixture();
-    const cleanup = await setupV2Plugin({
+    const cleanup = await setupNoticeV2Plugin({
       session,
       options: {
         agents: {
-          scout: {
-            fallback_models: ["zai/glm", "minimax/flash", "other/three"],
-          },
+          scout: { fallback_models: ["a/one", "b/two", "c/three"] },
         },
       },
     });
+    const start = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    const context = hooks.get("context")!;
+    const retry = hooks.get("retry")!;
+    const child = { sessionID: "child", agent: "scout" };
+    const models = [
+      { providerID: "a", id: "one" },
+      { providerID: "b", id: "two" },
+      { providerID: "c", id: "three" },
+    ];
     try {
-      const error = { type: "provider.rate-limit", status: 429, message };
-      await hooks.get("retry")?.({
-        sessionID: "first",
-        agent: "scout",
-        model: { providerID: "zai", id: "glm" },
-        error,
-        attempt: 1,
-        decision: { retry: true, delay: 1000 },
-      });
-      await hooks.get("context")?.({
-        sessionID: "child",
-        agent: "scout",
-        model: { providerID: "zai", id: "glm" },
-      });
-      await hooks.get("retry")?.({
-        sessionID: "child",
-        agent: "scout",
-        model: { providerID: "zai", id: "glm" },
-        error,
-        attempt: 2,
-        decision: { retry: true, delay: 1000 },
-      });
-      calls.length = 0;
-      const terminal = {
-        sessionID: "child",
-        agent: "scout",
-        model: { providerID: "minimax", id: "flash" },
-        error,
-        attempt: nextAttempt,
-        decision: { retry: false },
-      };
-      await hooks.get("retry")?.(terminal);
-      await hooks.get("retry")?.(terminal);
-      expect(calls.filter((call) => call.method === "interrupt")).toEqual([
-        { method: "interrupt", args: { sessionID: "child", resume: false } },
+      for (const [i, model] of models.entries()) {
+        // Distinct failures outside the session-wide fallback dedup window.
+        clock.mockReturnValue(start + i * 5000);
+        await context({ ...child, model });
+        const event = {
+          ...child,
+          model,
+          error: { type: "provider.rate-limit", status: 429, message },
+          attempt: i === 0 ? 1 : secondAttempt + i - 1,
+          decision: { retry: false },
+        };
+        await retry(event);
+        if (i < models.length - 1) {
+          expect(event.decision).toEqual({ retry: true, delay: 250 });
+        } else {
+          await retry(event);
+        }
+      }
+      expect(calls.map((call) => call.method)).toEqual([
+        "switchModel",
+        "switchModel",
+        "synthetic",
+        "interrupt",
       ]);
-      const notices = calls.filter((call) => call.method === "synthetic");
-      expect(notices).toHaveLength(1);
-      expect(notices[0]?.args).toMatchObject({
+      expect(calls.slice(0, 2).map((call) => call.args)).toEqual(
+        models.slice(1).map((model) => ({ sessionID: "child", model })),
+      );
+      expect(calls[2]?.args).toMatchObject({
         sessionID: "parent",
-        metadata: {
-          failedModel: "minimax/flash",
-          nextModel: "other/three",
-        },
+        resume: false,
+        text: expect.stringContaining(
+          "OpenCode Model Routing is requesting cancellation of subagent session",
+        ),
+        metadata: { childID: "child", failedModel: "c/three", nextModel: null },
       });
-      calls.length = 0;
-      await hooks.get("context")?.({
-        sessionID: "replacement",
-        agent: "scout",
-        model: { providerID: "minimax", id: "flash" },
-      });
-      expect(calls.filter((call) => call.method === "switchModel")).toEqual([
-        {
-          method: "switchModel",
-          args: {
-            sessionID: "replacement",
-            model: { providerID: "other", id: "three" },
-          },
-        },
-      ]);
+      expect(JSON.stringify(calls[2]?.args)).not.toContain(message);
+      expect(calls[3]?.args).toEqual({ sessionID: "child", resume: false });
     } finally {
+      clock.mockRestore();
       cleanup?.();
     }
-  });
-}
+  },
+);
 
-for (const failure of ["host veto", "switch rejected"] as const) {
-  test(`V2 relaunch still hands back the child on ${failure}`, async () => {
-    const { session, calls, hooks } = v2Fixture();
-    if (failure === "switch rejected") {
-      session.switchModel = async () => {
-        throw new Error("switch rejected");
-      };
-    }
-    const cleanup = await setupV2Plugin({
-      session,
-      options: {
-        agents: { scout: { fallback_models: ["zai/glm", "minimax/flash"] } },
+test("V2 child hands back once at maxDepth and a fresh child skips cooled models", async () => {
+  const { session, calls, hooks } = v2Fixture();
+  const cleanup = await setupNoticeV2Plugin({
+    session,
+    options: {
+      maxDepth: 1,
+      agents: {
+        scout: { fallback_models: ["a/one", "b/two", "c/three"] },
       },
-    });
-    try {
-      const error = { type: "provider.rate-limit", status: 429, message };
-      await hooks.get("retry")?.({
-        sessionID: "first",
-        agent: "scout",
-        model: { providerID: "zai", id: "glm" },
-        error,
-        attempt: 1,
-        decision: { retry: true, delay: 1000 },
-      });
-      await hooks.get("context")?.({
-        sessionID: "child",
-        agent: "scout",
-        model: { providerID: "zai", id: "glm" },
-      });
-      calls.length = 0;
-      const retry: {
-        sessionID: string;
-        agent: string;
-        model: { providerID: string; id: string };
-        error: typeof error;
-        attempt: number;
-        decision: { retry: boolean; delay?: number };
-      } = {
-        sessionID: "child",
-        agent: "scout",
-        model: { providerID: "zai", id: "glm" },
-        error,
-        attempt: 2,
-        decision: { retry: failure !== "host veto", delay: 1000 },
-      };
-      await hooks.get("retry")?.(retry);
-      expect(retry.decision).toEqual({ retry: false });
-      expect(calls.filter((call) => call.method === "interrupt")).toEqual([
-        { method: "interrupt", args: { sessionID: "child", resume: false } },
-      ]);
-    } finally {
-      cleanup?.();
-    }
+    },
   });
-}
+  const start = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(start);
+  const retry = hooks.get("retry")!;
+  try {
+    const first = {
+      sessionID: "child",
+      agent: "scout",
+      model: { providerID: "a", id: "one" },
+      error: quotaError,
+      attempt: 1,
+      decision: { retry: false },
+    };
+    await retry(first);
+    expect(first.decision).toEqual({ retry: true, delay: 250 });
 
-test("V2 host without synthetic still interrupts the child", async () => {
+    clock.mockReturnValue(start + 250);
+    const terminal = {
+      ...first,
+      model: { providerID: "b", id: "two" },
+      attempt: 2,
+      decision: { retry: false },
+    };
+    await retry(terminal);
+    await retry({ ...terminal, decision: { retry: false } });
+    expect(terminal.decision).toEqual({ retry: false });
+    expect(calls.map((call) => call.method)).toEqual([
+      "switchModel",
+      "synthetic",
+      "interrupt",
+    ]);
+    expect(calls[1]?.args).toMatchObject({
+      sessionID: "parent",
+      metadata: { failedModel: "b/two", nextModel: null },
+    });
+    expect(calls[2]?.args).toEqual({ sessionID: "child", resume: false });
+
+    calls.length = 0;
+    await hooks.get("context")?.({
+      sessionID: "replacement",
+      agent: "scout",
+      model: { providerID: "b", id: "two" },
+    });
+    expect(calls).toEqual([
+      {
+        method: "switchModel",
+        args: {
+          sessionID: "replacement",
+          model: { providerID: "c", id: "three" },
+        },
+      },
+    ]);
+  } finally {
+    clock.mockRestore();
+    cleanup?.();
+  }
+});
+
+test("V2 child is not approved to retry when the requested switch is rejected", async () => {
+  const { session, calls, hooks } = v2Fixture();
+  const switches: unknown[] = [];
+  session.switchModel = async (args) => {
+    switches.push(args);
+    throw new Error("switch rejected");
+  };
+  const cleanup = await setupNoticeV2Plugin({
+    session,
+    options: {
+      agents: { scout: { fallback_models: ["a/one", "b/two", "c/three"] } },
+    },
+  });
+  try {
+    const event = {
+      sessionID: "child",
+      agent: "scout",
+      model: { providerID: "a", id: "one" },
+      error: { type: "APIError", status: 429, message },
+      attempt: 1,
+      decision: { retry: false },
+    };
+    await hooks.get("retry")?.(event);
+    // Let the host report the failure. The rejected candidate stays healthy.
+    expect(event.decision).toEqual({ retry: false });
+    await hooks.get("context")?.({
+      sessionID: "other",
+      agent: "scout",
+      model: { providerID: "b", id: "two" },
+    });
+    expect(calls).toEqual([]);
+    expect(switches).toEqual([
+      { sessionID: "child", model: { providerID: "b", id: "two" } },
+    ]);
+  } finally {
+    cleanup?.();
+  }
+});
+
+test("V2 host without synthetic still interrupts the exhausted child", async () => {
   const fixture = v2Fixture();
   const { synthetic: _synthetic, ...session } = fixture.session;
   void _synthetic;
-  const cleanup = await setupV2Plugin({
+  const cleanup = await setupNoticeV2Plugin({
     session,
-    options: { agents: { scout: { fallback_models: ["a/one", "b/two"] } } },
+    options: { agents: { scout: { fallback_models: ["a/one"] } } },
   });
   try {
     await fixture.hooks.get("context")?.({

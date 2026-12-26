@@ -383,35 +383,90 @@ describe("V2 retry hook — fallback once, no duplicate replay", () => {
     expect(fixture.mock.callsTo("session.interrupt").length).toBe(0);
   });
 
-  test("subagent failure short-circuits: cooldown + state advance, abort hands back to parent", async () => {
+  test("root retains its dedup window for a different model and error category", async () => {
     const fixture = createMockV2Host({
-      agents: { general: { fallback_models: CHAIN } },
+      agents: { general: { fallback_models: [...CHAIN, "google/gemini"] } },
     });
-    fixture.mock.sessions.set("child", {
-      id: "child",
-      parentID: "parent",
-      agent: "general",
-    });
-    await setupV2Plugin(fixture.host);
-    await fixture.mock.registeredHooks.get("context")?.({
-      sessionID: "child",
-      agent: "general",
-      model: { providerID: "anthropic", id: "claude-opus-4-1" },
-    });
-    const lastEvent = retryEvent({ sessionID: "child" });
-    await fixture.mock.registeredHooks.get("retry")?.(lastEvent);
-    // Subagent short-circuit: no in-place replay; the terminal abort hands
-    // the parent Task wait back control (interrupt with resume:false) and
-    // the host retry is vetoed so nothing re-serves the aborted child.
-    expect(fixture.mock.callsTo("session.switchModel").length).toBe(0);
-    const interrupts = fixture.mock.callsTo("session.interrupt");
-    expect(interrupts.length).toBe(1);
-    expect(interrupts[0]).toMatchObject({
-      sessionID: "child",
-      resume: false,
-    });
-    expect((lastEvent.decision as { retry: boolean }).retry).toBe(false);
+    const cleanup = await setupV2Plugin(fixture.host);
+    const start = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    const retry = fixture.mock.registeredHooks.get("retry")!;
+    try {
+      const first = retryEvent();
+      await retry(first);
+      expect(first.decision).toEqual({ retry: true, delay: 250 });
+
+      clock.mockReturnValue(start + 250);
+      const second = retryEvent({
+        model: { providerID: "openai", id: "gpt-5.2" },
+        error: { type: "APIError", status: 401, message: "Unauthorized" },
+        attempt: 2,
+        decision: { retry: false },
+      });
+      await retry(second);
+      expect(second.decision).toEqual({ retry: false });
+      expect(fixture.mock.callsTo("session.switchModel")).toEqual([
+        { sessionID: "s1", model: { providerID: "openai", id: "gpt-5.2" } },
+      ]);
+    } finally {
+      clock.mockRestore();
+      cleanup?.();
+    }
   });
+
+  for (const [category, error] of [
+    [
+      "quota_exhausted",
+      {
+        type: "APIError",
+        status: 429,
+        message: "The usage limit has been reached",
+      },
+    ],
+    [
+      "auth_error",
+      { type: "APIError", status: 401, message: "Unauthorized" },
+    ],
+    [
+      "server_error",
+      { type: "APIError", status: 500, message: "upstream exploded" },
+    ],
+    ["unknown", { type: "provider.unknown", message: "Unspecified failure" }],
+  ] as const) {
+    test(`subagent continues on its fallback after ${category} despite a host veto`, async () => {
+      const fixture = createMockV2Host({
+        agents: { general: { fallback_models: CHAIN } },
+      });
+      fixture.mock.sessions.set("child", {
+        id: "child",
+        parentID: "parent",
+        agent: "general",
+      });
+      const cleanup = await setupV2Plugin(fixture.host);
+      try {
+        await fixture.mock.registeredHooks.get("context")?.({
+          sessionID: "child",
+          agent: "general",
+          model: { providerID: "anthropic", id: "claude-opus-4-1" },
+        });
+        const event = retryEvent({
+          sessionID: "child",
+          error,
+          decision: { retry: false },
+        });
+        await fixture.mock.registeredHooks.get("retry")?.(event);
+
+        expect(event.decision).toEqual({ retry: true, delay: 250 });
+        expect(fixture.mock.callsTo("session.switchModel")).toEqual([
+          { sessionID: "child", model: { providerID: "openai", id: "gpt-5.2" } },
+        ]);
+        expect(fixture.mock.callsTo("session.interrupt")).toEqual([]);
+        expect(fixture.mock.callsTo("session.prompt")).toEqual([]);
+      } finally {
+        cleanup?.();
+      }
+    });
+  }
 });
 
 describe("V2 configured primary at routing boundaries", () => {

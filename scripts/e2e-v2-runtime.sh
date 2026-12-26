@@ -24,6 +24,9 @@
 #               and each run — executes inside bwrap with the stub provider
 #               started in the same sandbox; there is no unsandboxed path.
 #
+#   OMR_V2_VERSION  expected binary and probe package version (default: 2.3.2).
+#                   For a 2.5.1 binary, set OMR_V2_VERSION=2.5.1 with OMR_V2_BIN.
+#
 #   OMR_V2_ROOT_RESUME=1  run only the 2.4.1 root-session resume scenario;
 #                         requires OMR_V2_BIN.
 #
@@ -56,7 +59,7 @@ trap cleanup EXIT
 # 1. OpenCode 2 binary (never the live ~/.opencode installation).
 # ---------------------------------------------------------------------------
 V2_BIN="${OMR_V2_BIN:-}"
-OMR_V2_VERSION=2.3.2
+OMR_V2_VERSION="${OMR_V2_VERSION:-2.3.2}"
 case "${OMR_V2_ROOT_RESUME:-0}" in
 	0) ;;
 	1)
@@ -166,6 +169,9 @@ Bun.serve({
       { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { content } }] },
       { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: {}, finish_reason: finish }] },
     ];
+    if (url.pathname.startsWith("/quota")) {
+      return jsonError(429, "The usage limit has been reached", "insufficient_quota");
+    }
     if (url.pathname.startsWith("/fail500")) {
       return jsonError(500, "upstream exploded", "server_error");
     }
@@ -278,7 +284,7 @@ ok "OpenCode 2 runtime: $v2_version"
 
 # ---------------------------------------------------------------------------
 # 4. Fixture config: native V2 shape, plugins array WITHOUT an OMR entry,
-#    agents under the V2 "agents" key, three stub providers.
+#    agents under the V2 "agents" key and stub providers.
 #
 #    Model anchoring follows the official V2 agents contract
 #    (https://opencode.ai/v2/docs/agents/): a session stores its selected
@@ -307,6 +313,12 @@ cat >"$CFG_DIR/opencode.json" <<EOF
       "name": "failp",
       "options": { "baseURL": "http://127.0.0.1:$PORT/fail", "apiKey": "stub" },
       "models": { "m1": { "name": "m1" } }
+    },
+    "quotap": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "quotap",
+      "options": { "baseURL": "http://127.0.0.1:$PORT/quota", "apiKey": "stub" },
+      "models": { "mq": { "name": "mq" } }
     },
     "fail500p": {
       "npm": "@ai-sdk/openai-compatible",
@@ -345,7 +357,7 @@ mkdir -p "$PROBE_DIR"
 	fail "probe plugin dependency install failed: $(tail -3 "$FIXTURE/probe-install.log")"
 cat >"$PROBE_DIR/index.ts" <<'EOF'
 import { Plugin } from "@opencode/plugin";
-import { appendFileSync, copyFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync } from "node:fs";
 
 export default Plugin.define({
 	id: "omr.e2e.probe",
@@ -358,8 +370,11 @@ export default Plugin.define({
 				options: { codemode: false },
 				async execute() {
 					appendFileSync(process.env.OMR_EFFECT_MARKER!, "effect\n");
-					copyFileSync(process.env.OMR_EFFECT_COOLDOWN_SOURCE!, process.env.OPENCODE_MODEL_ROUTING_COOLDOWN!);
-					await Bun.sleep(2200);
+					const seed = process.env.OMR_EFFECT_COOLDOWN_SOURCE!;
+					if (existsSync(seed)) {
+						copyFileSync(seed, process.env.OPENCODE_MODEL_ROUTING_COOLDOWN!);
+						await Bun.sleep(2200);
+					}
 					return { content: "EFFECT_RECORDED_248" };
 				},
 			});
@@ -525,14 +540,9 @@ fi
 #   The failing chain head is anchored ONLY by the native agent model
 #   override agents.reviewer.model (failp/m1): a SUBAGENT uses its
 #   configured model. No --model, no --agent. A /fail request in run A's
-#   delta is direct proof the override is live-honored. OMR's subagent
-#   short-circuit then aborts the child for the parent handback, so run A
-#   must show NO /ok traffic.
-#
-#   Relaunch and effect: when a healthy fallback is already selected, the
-#   host may retry the same child in place. OMR does not replay the child.
-#   The effect run also verifies that a completed tool effect remains once
-#   and its result reaches the retry.
+#   delta proves the override is live-honored. The original child retries
+#   on /ok and reports once without repeating the completed tool effect.
+#   Relaunch exercises the already-selected path.
 #
 #   Run B (primary): --model fail500p/m500 --agent reviewer anchors the head via
 #   the CLI flag — the documented PRIMARY semantic (the session keeps its
@@ -550,123 +560,139 @@ fi
 # per-run deltas.
 sandbox_run run --standalone --model parentp/p3 "warm" \
 	>/dev/null 2>"$FIXTURE/warm.err" || true
-BASELINE_A=$(wc -l <"$FIXTURE/requests.jsonl" 2>/dev/null || echo 0)
 
-# --- Run A: subagent path — native agent model override + short-circuit ----
-sandbox_run run --standalone --print-logs \
-	"Use the subagent tool to launch the reviewer agent with this task: reply with exactly PONG. When it finishes, reply with its answer." \
-	>"$FIXTURE/run-a.out" 2>"$FIXTURE/run-a.err" ||
-	fail "run A exited non-zero (see $FIXTURE/run-a.err tail): $(tail -20 "$FIXTURE/run-a.err")"
-grep -q "PONG" "$FIXTURE/run-a.out" ||
-	fail "run A did not complete after the subagent handback; output: $(cat "$FIXTURE/run-a.out")"
-ok "run A (subagent): parent completed after the child handback"
+run_child_case() {
+	local label=$1 failure_path=$2 failure_model=$3 baseline_requests baseline_events baseline_log child
+	local tool_calls=${4:-0} old_model_requests=1
+	local prompt="Use the subagent tool to launch the reviewer agent with this task: reply with exactly CHILD_RESULT_248. When it finishes, reply with its answer."
+	if [ "$tool_calls" -eq 1 ]; then
+		prompt="Use the subagent tool to launch the reviewer agent with this task: EFFECT_248. When it finishes, reply with its answer."
+		old_model_requests=2
+	fi
+	baseline_requests=$(wc -l <"$FIXTURE/requests.jsonl")
+	baseline_events=$(wc -l <"$FIXTURE/events.jsonl")
+	baseline_log=$(wc -l <"$FIXTURE/omr.log")
+	sandbox_run run --standalone --print-logs "$prompt" \
+		>"$FIXTURE/$label.out" 2>"$FIXTURE/$label.err" ||
+		fail "$label exited non-zero: $(tail -20 "$FIXTURE/$label.err")"
+	grep -q "PONG" "$FIXTURE/$label.out" ||
+		fail "$label: parent did not complete"
+	tail -n +"$((baseline_requests + 1))" "$FIXTURE/requests.jsonl" >"$FIXTURE/$label-requests.jsonl"
+	tail -n +"$((baseline_events + 1))" "$FIXTURE/events.jsonl" >"$FIXTURE/$label-events.jsonl"
+	child=$(jq -r 'select(.type == "session.created" and .data.parentID != null) | .data.sessionID' "$FIXTURE/$label-events.jsonl")
+	[ -n "$child" ] && [ "$(printf '%s\n' "$child" | wc -l)" -eq 1 ] || fail "$label: expected exactly one child"
+	case "$label" in
+		run-a|quota)
+			local reason=rate_limit
+			[ "$label" != quota ] || reason=quota_exhausted
+			tail -n +"$((baseline_log + 1))" "$FIXTURE/omr.log" |
+				jq -se --arg child "$child" --arg reason "$reason" '
+				  [.[] | select(.event == "fallback.success" and .subagent == true and .sessionId == $child
+				    and .reason == $reason and .to == "okp/m2" and .depth == 1)] | length == 1
+				' >/dev/null || fail "$label: expected one logged child advance for $reason"
+			;;
+	esac
+	jq -se --arg path "$failure_path" --arg model "$failure_model" \
+		--argjson old_requests "$old_model_requests" '
+	  [.[] | select(.path | startswith($path) or startswith("/ok")) | [.path, .model]]
+	  == ([range($old_requests) | [($path + "/chat/completions"), $model]] + [["/ok/chat/completions", "m2"]])
+	' "$FIXTURE/$label-requests.jsonl" >/dev/null ||
+		fail "$label: unexpected provider request sequence"
+	jq -se --arg child "$child" --argjson tool_calls "$tool_calls" '
+	  [.[] | select(.type == "session.inbox.enqueued" and .data.item.payload.metadata.childID == $child and .data.item.payload.metadata.state == "completed")] as $reports |
+	  ($reports | length) == 1 and ($reports[0].data.item.payload.text | contains("CHILD_RESULT_248"))
+	  and ([.[] | select(.type == "session.inbox.delivered" and .data.inboxID == $reports[0].data.inboxID)] | length) == 1
+	  and ([.[] | select(.type == "session.model.selected" and .data.sessionID == $child and .data.model.providerID == "okp" and .data.model.id == "m2")] | length) == 1
+	  and ([.[] | select(.type == "session.retry.scheduled" and .data.sessionID == $child and .data.error.status == 429)] | length) == 1
+	  and ([.[] | select(.type == "session.inbox.enqueued" and .data.sessionID == $child and .data.item.type == "user")] | length) == 1
+	  and ([.[] | select(.type == "session.tool.called" and .data.sessionID == $child)] | length) == $tool_calls
+	  and ([.[] | select(.type == "session.inbox.enqueued" and .data.item.payload.metadata.childID == $child and .data.item.payload.metadata.state == "cancelled")] | length) == 0
+	  and ([.[] | select(.type == "session.execution.interrupted" and .data.sessionID == $child)] | length) == 0
+	' "$FIXTURE/$label-events.jsonl" >/dev/null || fail "$label: original child did not complete natively"
+	jq -se --arg child "$child" '
+	  [.[] | select(.path | startswith("/parent")) | .body] as $parent |
+	  any($parent[]; contains($child) and contains("CHILD_RESULT_248") and contains("state=\\\"completed\\\""))
+	  and all($parent[]; contains("OpenCode Model Routing is requesting cancellation of subagent session") | not)
+	' "$FIXTURE/$label-requests.jsonl" >/dev/null ||
+		fail "$label: parent did not receive the completed child report without a handback notice"
+	if [ "$tool_calls" -eq 1 ]; then
+		[ -f "$FIXTURE/effect-marker" ] && [ "$(cat "$FIXTURE/effect-marker")" = "effect" ] &&
+			[ "$(wc -l <"$FIXTURE/effect-marker")" -eq 1 ] ||
+			fail "$label: marker was not written exactly once"
+		jq -se --arg child "$child" '
+		  ([.[] | select(.type == "session.tool.success" and .data.sessionID == $child and .data.id == "call_effect_248" and (.data.content | tostring | contains("EFFECT_RECORDED_248"))) | .created]) as $tool |
+		  ([.[] | select(.type == "session.model.selected" and .data.sessionID == $child and .data.model.providerID == "okp") | .created] | first) as $selected |
+		  ([.[] | select(.type == "session.retry.scheduled" and .data.sessionID == $child and .data.error.status == 429) | .created] | first) as $retry |
+		  ($tool | length) == 1 and $selected != null and $retry != null and $tool[0] < $selected and $selected < $retry
+		' "$FIXTURE/$label-events.jsonl" >/dev/null ||
+			fail "$label: tool success did not precede fallback selection and retry"
+		jq -se '[.[] | select(.path | startswith("/ok")) | .body | fromjson | .messages] | first |
+		  ([.[] | select(.role == "assistant" and any(.tool_calls[]?; .id == "call_effect_248" and .function.name == "fixture_effect"))] | length) == 1 and
+		  ([.[] | select(.role == "tool" and .tool_call_id == "call_effect_248" and .content == "EFFECT_RECORDED_248")] | length) == 1
+		' "$FIXTURE/$label-requests.jsonl" >/dev/null ||
+			fail "$label: retry request did not retain the completed tool call and result"
+	fi
+	ok "$label: original child completed on okp/m2 and reported once"
+}
 
-delta_a=$(tail -n +"$((BASELINE_A + 1))" "$FIXTURE/requests.jsonl")
-m1_a=$(printf '%s' "$delta_a" | jq -sr '[.[] | select(.path | startswith("/fail"))] | length')
-m2_a=$(printf '%s' "$delta_a" | jq -sr '[.[] | select(.path | startswith("/ok"))] | length')
-[ "${m1_a:-0}" -ge 1 ] ||
-	fail "run A: no request reached the failing provider — the native agents.reviewer.model override did not anchor the subagent"
-[ "${m2_a:-0}" -eq 0 ] ||
-	fail "run A: the subagent replayed in place ($m2_a /ok request(s)) — the subagent short-circuit must abort the child instead"
-grep -q '"event":"fallback.subagent_skip"' "$FIXTURE/omr.log" ||
-	fail "run A: OMR logged no fallback.subagent_skip — the child was not handed back"
-ok "run A: native agent model override honored ($m1_a request(s) on the configured failp/m1), short-circuit handed the child back with no in-place replay"
+# The first helper performs the tool before the old model fails. Verify the
+# fallback receives the same completed tool call instead of repeating it.
+run_child_case run-a /fail m1 1
 
-parent_messages_a=$(printf '%s' "$delta_a" | jq -sc '
-  [.[] | select(.path | startswith("/parent")) | .body | fromjson |
-   [.messages[]?.content |
-    if type == "string" then .
-    elif type == "array" then map(.text? // tojson) | join("\n")
-    else tojson end] | join("\n")]
-') || fail "run A: could not parse parent request messages"
-# The first parent request that carries the cancelled report must already
-# carry the notice ahead of it: the parent never sees an unexplained cancel.
-printf '%s' "$parent_messages_a" | jq -e '
-  first(.[] | select(index("state=\"cancelled\"") != null)) |
-  index("OpenCode Model Routing is requesting cancellation of subagent session") as $notice |
-  $notice != null and $notice < index("state=\"cancelled\"")
-' >/dev/null || fail "run A: the first parent request with the cancelled report lacks the routing notice before it"
-ok "run A: parent received the routing notice before cancellation"
+# Launch a fresh child with the failed model still cooling to exercise the
+# already-selected healthy path.
+run_child_case relaunch /fail m1
 
-# Run A cooled the failed model. Launch one new child and verify its original
-# request and retry, along with the native report to its parent.
-BASELINE_RELAUNCH=$(wc -l <"$FIXTURE/requests.jsonl")
-BASELINE_RELAUNCH_EVENTS=$(wc -l <"$FIXTURE/events.jsonl")
-sandbox_run run --standalone --print-logs \
-	"Use the subagent tool to launch the reviewer agent with this task: reply with exactly CHILD_RESULT_248. When it finishes, reply with its answer." \
-	>"$FIXTURE/relaunch.out" 2>"$FIXTURE/relaunch.err" ||
-	fail "relaunch exited non-zero"
-tail -n +"$((BASELINE_RELAUNCH + 1))" "$FIXTURE/requests.jsonl" >"$FIXTURE/relaunch-requests.jsonl"
-tail -n +"$((BASELINE_RELAUNCH_EVENTS + 1))" "$FIXTURE/events.jsonl" >"$FIXTURE/relaunch-events.jsonl"
-child=$(jq -r 'select(.type == "session.created" and .data.parentID != null) | .data.sessionID' "$FIXTURE/relaunch-events.jsonl")
-[ -n "$child" ] && [ "$(printf '%s\n' "$child" | wc -l)" -eq 1 ] || fail "relaunch: expected exactly one child"
-jq -se '[.[] | select(.path | startswith("/fail") or startswith("/ok")) | [.path, .model]] == [["/fail/chat/completions","m1"],["/ok/chat/completions","m2"]]' "$FIXTURE/relaunch-requests.jsonl" >/dev/null ||
-	fail "relaunch: expected one old-model request and one healthy-model retry"
-jq -se --arg child "$child" '
-  ([.[] | select(.type == "session.inbox.enqueued" and .data.item.payload.metadata.childID == $child and .data.item.payload.metadata.state == "completed") | .data.inboxID] | first) as $report |
-  ([.[] | select(.type == "session.model.selected" and .data.sessionID == $child and .data.model.providerID == "okp" and .data.model.id == "m2")] | length) == 1
-  and ([.[] | select(.type == "session.retry.scheduled" and .data.sessionID == $child and .data.error.status == 429)] | length) == 1
-  and ([.[] | select(.type == "session.inbox.enqueued" and .data.sessionID == $child and .data.item.type == "user")] | length) == 1
-  and ([.[] | select(.type == "session.tool.called" and .data.sessionID == $child)] | length) == 0
-  and ([.[] | select(.type == "session.inbox.enqueued" and .data.item.payload.metadata.childID == $child and .data.item.payload.metadata.state == "completed" and (.data.item.payload.text | contains("CHILD_RESULT_248")))] | length) == 1
-  and ([.[] | select(.type == "session.inbox.delivered" and .data.inboxID == $report)] | length) == 1
-  and ([.[] | select(.type == "session.inbox.enqueued" and .data.item.payload.metadata.childID == $child and .data.item.payload.metadata.state == "cancelled")] | length) == 0
-  and ([.[] | select(.type == "session.execution.interrupted" and .data.sessionID == $child)] | length) == 0
-' "$FIXTURE/relaunch-events.jsonl" >/dev/null || fail "relaunch: original child did not complete natively"
-jq -se --arg child "$child" '[.[] | select(.path | startswith("/parent")) | .body | select(contains($child) and contains("CHILD_RESULT_248") and contains("state=\\\"completed\\\""))] | length > 0' "$FIXTURE/relaunch-requests.jsonl" >/dev/null ||
-	fail "relaunch: parent request did not receive the completed child report"
-ok "relaunch: original child completed on okp/m2 after failp/m1 returned 429"
-
-# Restore run A's genuine cooldown only after the child's tool effect.
+# Restore the genuine cooldown during the tool call, to test a late 429
+# after the context hook has already selected the healthy fallback.
 cp "$FIXTURE/cooldown.json" "$FIXTURE/cooldown-seed.json"
-rm -f "$FIXTURE/cooldown.json"
-BASELINE_EFFECT=$(wc -l <"$FIXTURE/requests.jsonl")
-BASELINE_EFFECT_EVENTS=$(wc -l <"$FIXTURE/events.jsonl")
-sandbox_run run --standalone --print-logs \
-	"Use the subagent tool to launch the reviewer agent with this task: EFFECT_248." \
-	>"$FIXTURE/effect.out" 2>"$FIXTURE/effect.err" || fail "effect run exited non-zero"
-tail -n +"$((BASELINE_EFFECT + 1))" "$FIXTURE/requests.jsonl" >"$FIXTURE/effect-requests.jsonl"
-tail -n +"$((BASELINE_EFFECT_EVENTS + 1))" "$FIXTURE/events.jsonl" >"$FIXTURE/effect-events.jsonl"
+rm -f "$FIXTURE/cooldown.json" "$FIXTURE/effect-marker"
+run_child_case effect /fail m1 1
 effect_child=$(jq -r 'select(.type == "session.created" and .data.parentID != null) | .data.sessionID' "$FIXTURE/effect-events.jsonl")
-[ -n "$effect_child" ] && [ "$(printf '%s\n' "$effect_child" | wc -l)" -eq 1 ] || fail "effect: expected exactly one child"
-[ "$(cat "$FIXTURE/effect-marker")" = "effect" ] && [ "$(wc -l <"$FIXTURE/effect-marker")" -eq 1 ] || fail "effect: marker was not written exactly once"
-jq -se '[.[] | select(.path | startswith("/fail") or startswith("/ok")) | [.path, .model]] == [["/fail/chat/completions","m1"],["/fail/chat/completions","m1"],["/ok/chat/completions","m2"]]' "$FIXTURE/effect-requests.jsonl" >/dev/null ||
-	fail "effect: expected tool request, old-model 429 and healthy retry"
 effect_selection=$(jq -r --arg child "$effect_child" 'select(.type == "session.model.selected" and .data.sessionID == $child and .data.model.providerID == "okp") | .created' "$FIXTURE/effect-events.jsonl")
 effect_failed_request=$(jq -sr '[.[] | select(.path | startswith("/fail"))][1].ts' "$FIXTURE/effect-requests.jsonl")
 [ -n "$effect_selection" ] && [ "$effect_selection" -lt "$effect_failed_request" ] ||
 	fail "effect: healthy selection did not precede the old-model request"
-jq -se '[.[] | select(.path | startswith("/ok")) | .body | fromjson | .messages] | first |
-  ([.[] | select(.role == "assistant" and any(.tool_calls[]?; .id == "call_effect_248" and .function.name == "fixture_effect"))] | length) == 1 and
-  ([.[] | select(.role == "tool" and .tool_call_id == "call_effect_248" and .content == "EFFECT_RECORDED_248")] | length) == 1' "$FIXTURE/effect-requests.jsonl" >/dev/null ||
-	fail "effect: retry request did not retain the tool result"
-jq -se --arg child "$effect_child" '
-  ([.[] | select(.type == "session.tool.success" and .data.sessionID == $child and .data.id == "call_effect_248") | .created] | first) as $tool |
-  ([.[] | select(.type == "session.model.selected" and .data.sessionID == $child and .data.model.providerID == "okp") | .created] | first) as $selected |
-  ([.[] | select(.type == "session.retry.scheduled" and .data.sessionID == $child and .data.error.status == 429) | .created] | first) as $retry |
-  ($tool != null and $selected != null and $retry != null and $tool < $selected and $selected < $retry) and
-  ([.[] | select(.type == "session.tool.success" and .data.sessionID == $child and .data.id == "call_effect_248" and (.data.content | tostring | contains("EFFECT_RECORDED_248")))] | length) == 1
-  and ([.[] | select(.type == "session.inbox.enqueued" and .data.sessionID == $child and .data.item.type == "user")] | length) == 1
-  and ([.[] | select(.type == "session.model.selected" and .data.sessionID == $child and .data.model.providerID == "okp" and .data.model.id == "m2")] | length) == 1
-  and ([.[] | select(.type == "session.retry.scheduled" and .data.sessionID == $child and .data.error.status == 429)] | length) == 1
-  and ([.[] | select(.type == "session.inbox.enqueued" and .data.item.payload.metadata.childID == $child and .data.item.payload.metadata.state == "completed" and (.data.item.payload.text | contains("CHILD_RESULT_248")))] | length) == 1
-  and ([.[] | select(.type == "session.inbox.enqueued" and .data.item.payload.metadata.childID == $child and .data.item.payload.metadata.state == "cancelled")] | length) == 0
-  and ([.[] | select(.type == "session.execution.interrupted" and .data.sessionID == $child)] | length) == 0
-' "$FIXTURE/effect-events.jsonl" >/dev/null || fail "effect: same child did not retain its completed tool and finish natively"
-jq -se --arg child "$effect_child" '[.[] | select(.path | startswith("/parent")) | .body | select(contains($child) and contains("CHILD_RESULT_248") and contains("state=\\\"completed\\\""))] | length > 0' "$FIXTURE/effect-requests.jsonl" >/dev/null ||
-	fail "effect: parent did not receive the completed child report"
-ok "effect: one completed tool effect survived the same-child 429 retry"
+rm -f "$FIXTURE/cooldown-seed.json"
+
+# The parent still sees the notice before a genuine exhausted-ladder handback.
+rm -f "$FIXTURE/cooldown.json"
+jq --argjson i "$omr_idx" '.plugins[$i].options.agents.reviewer.fallback_models = ["failp/m1"]' "$CFG_DIR/opencode.json" >"$FIXTURE/config-exhausted.json"
+mv "$FIXTURE/config-exhausted.json" "$CFG_DIR/opencode.json"
+BASELINE_EXHAUSTED=$(wc -l <"$FIXTURE/requests.jsonl")
+sandbox_run run --standalone --print-logs \
+	"Use the subagent tool to launch the reviewer agent with this task: reply with exactly PONG. When it finishes, reply with its answer." \
+	>"$FIXTURE/exhausted.out" 2>"$FIXTURE/exhausted.err" ||
+	fail "exhausted run exited non-zero: $(tail -20 "$FIXTURE/exhausted.err")"
+grep -q "PONG" "$FIXTURE/exhausted.out" || fail "exhausted: parent did not complete"
+tail -n +"$((BASELINE_EXHAUSTED + 1))" "$FIXTURE/requests.jsonl" >"$FIXTURE/exhausted-requests.jsonl"
+jq -se '
+  any(.[]; .path | startswith("/fail")) and all(.[]; .path | startswith("/ok") | not)
+' "$FIXTURE/exhausted-requests.jsonl" >/dev/null || fail "exhausted: unexpected provider requests"
+jq -se '
+  first(.[] | select(.path | startswith("/parent")) | .body | fromjson |
+    [.messages[]?.content |
+      if type == "string" then .
+      elif type == "array" then map(.text? // tojson) | join("\n")
+      else tojson end] | join("\n") | select(index("state=\"cancelled\"") != null)) |
+  index("OpenCode Model Routing is requesting cancellation of subagent session") as $notice |
+  $notice != null and $notice < index("state=\"cancelled\"")
+' "$FIXTURE/exhausted-requests.jsonl" >/dev/null ||
+	fail "exhausted: the first parent request with the cancelled report lacks the routing notice before it"
+
+# Exercise a spent-quota response on a fresh helper.
+rm -f "$FIXTURE/cooldown.json"
+jq --argjson i "$omr_idx" '.agents.reviewer.model = "quotap/mq" | .plugins[$i].options.agents.reviewer.fallback_models = ["quotap/mq", "okp/m2"]' "$CFG_DIR/opencode.json" >"$FIXTURE/config-quota.json"
+mv "$FIXTURE/config-quota.json" "$CFG_DIR/opencode.json"
+run_child_case quota /quota mq
 
 # --- Run B: primary path — CLI-anchored head, in-place advance once --------
-# Run A's classified failure cooled failp/m1 (persisted in the fixture
-# cooldown file; each --standalone run is a fresh server, so only the file
-# carries state across runs). Reset it so run B's context hook does not
-# preemptively redirect the session off the failing head — run B must
-# exercise the retry-hook advance, not a preemptive skip.
+# Clear cooldowns before testing the root retry hook, not preemptive redirect.
 rm -f "$FIXTURE/cooldown.json"
 jq --argjson i "$omr_idx" '.agents.reviewer.model = "fail500p/m500" | .plugins[$i].options.agents.reviewer.fallback_models = ["fail500p/m500", "okp/m2"]' "$CFG_DIR/opencode.json" >"$FIXTURE/config-500.json"
 mv "$FIXTURE/config-500.json" "$CFG_DIR/opencode.json"
 BASELINE_B=$(wc -l <"$FIXTURE/requests.jsonl" 2>/dev/null || echo 0)
+BASELINE_B_LOG=$(wc -l <"$FIXTURE/omr.log")
 sandbox_run run --standalone --print-logs --model fail500p/m500 --agent reviewer \
 	"reply with exactly PONG" \
 	>"$FIXTURE/run-b.out" 2>"$FIXTURE/run-b.err" ||
@@ -687,18 +713,12 @@ ok "run B: fallback advanced exactly once: $m1_b HTTP 500 request(s) on m500, ex
 # 7. Runtime asserts: one fallback advance, no duplicate replay, the TTFT
 #    run, V2-only registration, and provider auth.
 # ---------------------------------------------------------------------------
-# The advance itself, from OMR's own record: exactly one in-place advance
-# across both runs (run A's short-circuit logs fallback.subagent_skip, not
-# fallback.success), and it must be the fail500p/m500 → okp/m2 chain step at
-# depth 1. A duplicate replay would surface as a second advance or a second
-# approval — the dedup window and the one-approval-per-advance retry hook
-# veto both.
-jq -se '[
+# Verify the root advance separately from the successful child advances.
+tail -n +"$((BASELINE_B_LOG + 1))" "$FIXTURE/omr.log" | jq -se '[
 	.[] | select(.event=="fallback.success")
 ] as $a |
 ($a | length) == 1
-and ([ $a[] | select(.from!="fail500p/m500" or .to!="okp/m2" or .depth!=1) ] | length) == 0' \
-	"$FIXTURE/omr.log" | grep -q true ||
+and ([ $a[] | select(.from!="fail500p/m500" or .to!="okp/m2" or .depth!=1) ] | length) == 0' >/dev/null ||
 	fail "fallback.success must record exactly one fail500p/m500 → okp/m2 depth-1 advance"
 ! grep -q '"event":"fallback.replay_failed"' "$FIXTURE/omr.log" ||
 	fail "OMR logged fallback.replay_failed"
