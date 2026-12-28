@@ -311,7 +311,9 @@ describe("V1 native child — productive work survives the TTFT deadline", () =>
     await new Promise((r) => setTimeout(r, 120));
     expect(client.callsTo("session.abort")).toHaveLength(1);
     expect(client.callsTo("session.prompt")).toHaveLength(0);
-    expect(ctx.store.health.isInCooldown("a/one" as ModelKey)).toBe(true);
+    expect(ctx.store.health.isInCooldown("a/one" as ModelKey, SESSION)).toBe(
+      true,
+    );
   });
 });
 

@@ -6,6 +6,8 @@
 import type { ModelHealthMap } from "../state/model-health.ts";
 import type { ModelKey } from "../types.ts";
 
+type HealthView = Pick<ModelHealthMap, "isInCooldown">;
+
 /**
  * The one admission test every selection shares: a model is admissible when
  * it is not blocked for the agent, not in cooldown, not vetoed by the
@@ -15,7 +17,7 @@ import type { ModelKey } from "../types.ts";
  */
 export function isModelAdmissible(
   model: ModelKey,
-  health: ModelHealthMap,
+  health: HealthView,
   blocked?: ReadonlySet<ModelKey>,
   unavailable?: (key: ModelKey) => boolean,
   familyVeto?: (key: ModelKey) => boolean,
@@ -60,7 +62,7 @@ export function resolveFallbackModel(
   currentModel: ModelKey | null,
   chain: ModelKey[],
   depth: number,
-  health: ModelHealthMap,
+  health: HealthView,
   maxDepth: number,
   blocked?: ReadonlySet<ModelKey>,
   unavailable?: (key: ModelKey) => boolean,

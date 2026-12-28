@@ -41,6 +41,8 @@ export interface HealthRecord {
 
 export type NowFn = () => number;
 
+const TTFT_CORROBORATION_MS = 30_000;
+
 /**
  * Structural interface for the persistent cooldown backend.
  * `CooldownStore` from cooldown-store.ts satisfies this; tests may pass
@@ -61,6 +63,10 @@ export interface CooldownStoreLike {
 
 export class ModelHealthMap {
   private records = new Map<ModelKey, HealthRecord>();
+  private ttft = new Map<
+    ModelKey,
+    Map<string, { observedAt: number; expiresAt: number }>
+  >();
   private now: NowFn;
   private readonly cooldownStore: CooldownStoreLike | undefined;
 
@@ -78,6 +84,49 @@ export class ModelHealthMap {
 
   set(key: ModelKey, record: HealthRecord): void {
     this.records.set(key, record);
+  }
+
+  forSession(sessionId: string): Pick<ModelHealthMap, "isInCooldown"> {
+    return {
+      isInCooldown: (key) => this.isInCooldown(key, sessionId),
+    };
+  }
+
+  recordTtftTimeout(
+    key: ModelKey,
+    sessionId: string,
+    durationMs: number,
+  ): Promise<void> {
+    if (durationMs === 0) return Promise.resolve();
+    const now = this.now();
+    for (const [model, reports] of this.ttft) {
+      for (const [session, report] of reports) {
+        if (
+          report.expiresAt <= now &&
+          report.observedAt <= now - TTFT_CORROBORATION_MS
+        ) {
+          reports.delete(session);
+        }
+      }
+      if (reports.size === 0) this.ttft.delete(model);
+    }
+
+    const reports = this.ttft.get(key) ?? new Map();
+    reports.set(sessionId, { observedAt: now, expiresAt: now + durationMs });
+    this.ttft.set(key, reports);
+    // One stall is ambiguous. Only corroboration from a second session in
+    // this process can publish a shared cooldown; don't renew an active one.
+    if (!this.isInCooldown(key)) {
+      for (const [session, report] of reports) {
+        if (
+          session !== sessionId &&
+          report.observedAt > now - TTFT_CORROBORATION_MS
+        ) {
+          return this.cooldown(key, durationMs, "ttft_timeout");
+        }
+      }
+    }
+    return Promise.resolve();
   }
 
   /**
@@ -158,8 +207,14 @@ export class ModelHealthMap {
    * written back as a `persisted` cooling record, so later reads take the
    * live-record path above.
    */
-  isInCooldown(key: ModelKey): boolean {
+  isInCooldown(key: ModelKey, sessionId?: string): boolean {
     const now = this.now();
+    if (
+      sessionId !== undefined &&
+      (this.ttft.get(key)?.get(sessionId)?.expiresAt ?? 0) > now
+    ) {
+      return true;
+    }
     const r = this.records.get(key);
     if (r?.state === "cooling") {
       if (r.cooldownUntil > now) {

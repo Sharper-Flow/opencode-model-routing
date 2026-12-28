@@ -87,7 +87,7 @@ export function applyResumeReturn(
   if (
     !isModelAdmissible(
       marker.original,
-      store.health,
+      store.health.forSession(input.sessionId),
       blocked?.get(input.agentName),
       claudeUnavailableVeto(
         input.snapshot ?? null,
@@ -140,7 +140,7 @@ export function applyLiveReturn(
     store.isInFlight(input.sessionId) ||
     !isModelAdmissible(
       intended,
-      store.health,
+      store.health.forSession(input.sessionId),
       blocked?.get(input.agentName),
       claudeUnavailableVeto(
         input.snapshot ?? null,
@@ -222,7 +222,7 @@ export function applyPreemptiveSkip(
         null,
         chains.get(input.agentName) ?? [],
         0,
-        store.health,
+        store.health.forSession(input.sessionId),
         config.maxDepth,
         blocklist,
         claudeUnavailableVeto(
@@ -256,7 +256,7 @@ export function applyPreemptiveSkip(
         null,
         chains.get(input.agentName) ?? [],
         0,
-        store.health,
+        store.health.forSession(input.sessionId),
         config.maxDepth,
         blocklist,
         claudeUnavailableVeto(
@@ -291,7 +291,7 @@ export function applyPreemptiveSkip(
     // The blocklist stays inactive here with the agent identity: applying a
     // guessed agent's blocklist would be the same heuristic this guard
     // refuses.
-    if (!store.health.isInCooldown(key)) return;
+    if (!store.health.isInCooldown(key, input.sessionId)) return;
     const matches = [...chains.values()].filter((candidate) =>
       candidate.includes(key),
     );
@@ -306,7 +306,7 @@ export function applyPreemptiveSkip(
     chain = matches[0]!;
   }
 
-  const cooling = store.health.isInCooldown(key);
+  const cooling = store.health.isInCooldown(key, input.sessionId);
   if (cooling && input.pinnedChild) {
     logger.info("preemptive.pinned_child_retained", {
       sessionId: input.sessionId,
@@ -356,7 +356,7 @@ export function applyPreemptiveSkip(
     key,
     chain,
     0,
-    store.health,
+    store.health.forSession(input.sessionId),
     config.maxDepth,
     input.agentName ? blocked?.get(input.agentName) : undefined,
     claudeUnavailableVeto(

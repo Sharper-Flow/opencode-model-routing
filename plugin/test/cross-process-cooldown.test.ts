@@ -319,19 +319,25 @@ describe("AC4: persistent cooldown survives restart; expired entries pruned", ()
 });
 
 // ---------------------------------------------------------------------------
-// AC5 — Subagent TTFT triggers persistent cooldown (cross-process aspect).
+// TTFT evidence is local; a corroborated cooldown is shared.
 // ---------------------------------------------------------------------------
 
-describe("AC5: subagent TTFT cooldown observable cross-process", () => {
-  test("process A's cooldown set via subagent short-circuit visible to process B", async () => {
-    // This test simulates the post-handleTtftTimeout state: A's attemptFallback
-    // (subagent path) called cooldown() which persisted. Process B should see it.
-    const storeA = newProcessStore();
-    // Simulate the cooldown call that attemptFallback(isSubagent:true) makes.
-    await storeA.health.cooldown("kimi/k", 60 * 60_000, "quota_exhausted");
+describe("TTFT cooldown observable cross-process", () => {
+  test("only recent reports from distinct sessions on the same model publish a cooldown", async () => {
+    let now = Date.now();
+    const storeA = newProcessStore(() => now);
+    const duration = 300_000;
+    const model = "kimi/k";
+    await storeA.health.recordTtftTimeout(model, "s1", duration);
+    await storeA.health.recordTtftTimeout(model, "s1", duration);
+    await storeA.health.recordTtftTimeout("other/model", "s2", duration);
+    now += 31_000;
+    await storeA.health.recordTtftTimeout(model, "s2", duration);
+    expect(storeA.health.isInCooldown(model, "s1")).toBe(true);
+    expect(newProcessStore(() => now).health.isInCooldown(model)).toBe(false);
 
-    // Process B: independent process. Its preemptive redirect should skip kimi.
-    const storeB = newProcessStore();
+    await storeA.health.recordTtftTimeout(model, "s3", duration);
+    const storeB = newProcessStore(() => now);
     const chains = new Map<string, ModelKey[]>([
       ["agent", ["kimi/k", "openai/o"]],
     ]);
