@@ -70,9 +70,10 @@ Recovery details:
   processes through a cooldown file, so a fresh OpenCode session does not
   immediately re-probe a dead model.
 - **First-token timeouts**: one timeout cools the model only in the session
-  that timed out. If two distinct sessions in the same plugin process time
-  out on the same model within 30 seconds, the plugin publishes a shared
-  cooldown. An isolated timeout is not written to the cooldown file.
+  that timed out. If two distinct sessions in the same plugin instance (one
+  OpenCode process and project directory) time out on the same model within
+  30 seconds, the plugin publishes a shared cooldown. An isolated timeout is
+  not written to the cooldown file, so `omr-cooldown` cannot list or clear it.
 - **Sub-agent aware**: on OpenCode 2, a classified provider failure can move
   the child onto a healthy fallback in the same session, including when
   Claude becomes unavailable mid-request. A late failure from the old model

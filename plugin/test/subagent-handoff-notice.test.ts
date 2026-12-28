@@ -236,13 +236,22 @@ test("first-token timeout notices the parent before abort", async () => {
   expect(notice.body.text).toContain(
     "Cause: no first token within 1200 ms (ttft_timeout)",
   );
-  expect(notice.body.text).toContain("a/one");
-  expect(notice.body.text).toContain("avoided for about 5 minutes");
+  expect(notice.body.text).toContain("Failed model: a/one.");
+  expect(notice.body.text).not.toContain("avoided for");
   expect(notice.body.metadata).toMatchObject({
     reason: "ttft_timeout",
     failedModel: "a/one",
     nextModel: "b/two",
   });
+});
+
+test("a corroborated first-token timeout reports the shared cooldown", async () => {
+  const { ctx, client } = fixture();
+  await ctx.store.health.recordTtftTimeout("a/one", "other", 300_000);
+  await handleTtftTimeout(ctx, client, "child", "scout");
+  expect(noticeBeforeAbort(client).body.text).toContain(
+    "Failed model: a/one, avoided for about 5 minutes.",
+  );
 });
 
 test("exhausted chain reports that this handoff selected no fallback", async () => {

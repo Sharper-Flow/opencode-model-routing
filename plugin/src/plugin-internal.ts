@@ -1038,12 +1038,19 @@ export async function handleTtftTimeout(
       // Unlike session.error, a TTFT timeout has no provider error to
       // terminate the child. Abort only this stalled-child path so the parent
       // Task wait observes a terminal cancellation and regains control.
+      // A lone timeout cools the model for this child only, so the notice
+      // reports avoidance only when a relaunched child would also meet it.
+      const failedModel = result.cooldownTarget ?? null;
+      const shared =
+        failedModel !== null && ctx.store.health.isInCooldown(failedModel);
       await abortSubagentSession(ctx, client, sessionId, "ttft", {
         agent: agentName,
         reason: "ttft_timeout",
         cause: `no first token within ${ctx.config.ttftMs} ms (ttft_timeout)`,
-        failedModel: result.cooldownTarget ?? null,
-        cooldownMs: result.cooldownMs,
+        failedModel,
+        cooldownMs: shared
+          ? ctx.store.health.get(failedModel).cooldownUntil - Date.now()
+          : undefined,
         nextModel: result.fallbackModel ?? null,
       });
     }
