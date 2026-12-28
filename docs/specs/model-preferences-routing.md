@@ -222,8 +222,11 @@ Under OpenCode 2 the plugin context replaces the client argument:
   A child's retry signals deduplicate by model and attempt. OMR clears that
   record, the veto overrides, and the handback flag on a new execution or
   conversation context. A failure from the newly selected fallback can
-  advance within the session-wide dedup window. The root and V1 dedup rules
-  do not change.
+  advance within the session-wide dedup window. A root session's retry
+  signals deduplicate by model and category, and by model and error
+  fingerprint. A failure on the model OMR just selected for the root can also
+  advance within that window; a failure on any other model cannot. V1 dedup
+  is not scoped by model.
   A child also hands back when a parent pin it is still using fails or a
   first-token timeout ends the turn. The V2 retry hook vetoes host retries
   after handback.
@@ -250,7 +253,7 @@ Under OpenCode 2 the plugin context replaces the client argument:
   waking the parent when its identity and the synthetic method are available.
   A native Task result can wake the parent. The notice identifies OMR's
   cancellation request, the child and agent, cause, failed model, positive
-  cooldown when applicable, and the fallback candidate selected by this
+  shared cooldown when applicable, and the fallback candidate selected by this
   handoff, if any. A fresh launch can route differently; a later native
   cancelled result is not guaranteed. The parent receives
   the notice as user-role input, so a provider failure's cause is its
@@ -271,6 +274,9 @@ Under OpenCode 2 the plugin context replaces the client argument:
   duplicates the user turn), so in-run TTFT turn completion remains an
   upstream limitation. @ v2.3.2 the stalled `opencode run` exits 1 with
   `Session interrupted: user` and empty output.
+  One timeout cools the model only for the session that saw it. A second
+  session timing out on the same model within 30 seconds, in the same plugin
+  instance, publishes the shared cooldown.
 
 ### V2 package loading contract
 

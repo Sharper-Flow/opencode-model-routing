@@ -72,7 +72,7 @@ export function applyAvailabilityPreflight(
     `${current.providerID}/${current.modelID}`,
     chain,
     0,
-    store.health,
+    store.health.forSession(input.sessionId),
     maxDepth,
     blocked,
     veto,

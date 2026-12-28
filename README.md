@@ -69,6 +69,11 @@ Recovery details:
   fallback whenever no fresh boundary exists. Cooldowns are shared across
   processes through a cooldown file, so a fresh OpenCode session does not
   immediately re-probe a dead model.
+- **First-token timeouts**: one timeout cools the model only in the session
+  that timed out. If two distinct sessions in the same plugin instance (one
+  OpenCode process and project directory) time out on the same model within
+  30 seconds, the plugin publishes a shared cooldown. An isolated timeout is
+  not written to the cooldown file, so `omr-cooldown` cannot list or clear it.
 - **Sub-agent aware**: on OpenCode 2, a classified provider failure can move
   the child onto a healthy fallback in the same session, including when
   Claude becomes unavailable mid-request. A late failure from the old model
@@ -347,7 +352,7 @@ are deliberately conservative (`plugin/src/types.ts`):
 | `cooldownMs`           | `300000`  | Default cooldown window in ms after a failure.                                                                                                                                                                                 |
 | `cooldownMsByCategory` | see below | Per-category overrides; `rate_limit` and `auth_error` get 30 min, `quota_exhausted` 10 min. For `quota_exhausted` and `rate_limit` these are the fallback windows — a fresh provider-reported reset boundary takes precedence. |
 | `maxDepth`             | `3`       | Max fallback depth per session (prevents infinite cascades).                                                                                                                                                                   |
-| `dedupWindowMs`        | `3000`    | Collapses fallback triggers within this window for the same session.                                                                                                                                                           |
+| `dedupWindowMs`        | `3000`    | Collapses fallback triggers within this window for the same session. A V2 retry failure on the model the root session just switched to can advance immediately.                                                                 |
 | `abortWaitMs`          | `150`     | Pause between `abort()` and the recovery `prompt()` in ms.                                                                                                                                                                     |
 | `preserveContext`      | `true`    | Summarise completed mid-turn work into the re-prompt on rotation.                                                                                                                                                              |
 

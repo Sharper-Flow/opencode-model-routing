@@ -54,7 +54,7 @@ describe("handleTtftTimeout — subagent-aware (Part 2, AC5)", () => {
     expect(client.callsTo("session.revert")).toHaveLength(0);
     expect(client.callsTo("session.prompt")).toHaveLength(0);
     // Cooldown WAS set on the failing model.
-    expect(ctx.store.health.isInCooldown("a/one" as ModelKey)).toBe(true);
+    expect(ctx.store.health.isInCooldown("a/one" as ModelKey, "s1")).toBe(true);
   });
 
   test("primary session (no parentID) → full recovery: messages/abort/prompt", async () => {
@@ -77,7 +77,7 @@ describe("handleTtftTimeout — subagent-aware (Part 2, AC5)", () => {
     expect(client.callsTo("session.revert")).toHaveLength(0);
     expect(client.callsTo("session.prompt")).toHaveLength(1);
     // Cooldown set on failing model.
-    expect(ctx.store.health.isInCooldown("a/one" as ModelKey)).toBe(true);
+    expect(ctx.store.health.isInCooldown("a/one" as ModelKey, "s1")).toBe(true);
   });
 
   test("detectSubagent throws (session.get error) → treated as primary (EC5)", async () => {
@@ -97,7 +97,7 @@ describe("handleTtftTimeout — subagent-aware (Part 2, AC5)", () => {
     expect(client.callsTo("session.abort")).toHaveLength(1);
     expect(client.callsTo("session.revert")).toHaveLength(0);
     expect(client.callsTo("session.prompt")).toHaveLength(1);
-    expect(ctx.store.health.isInCooldown("a/one" as ModelKey)).toBe(true);
+    expect(ctx.store.health.isInCooldown("a/one" as ModelKey, "s1")).toBe(true);
   });
 
   test("subagent detection is cached across TTFT retries on same session", async () => {
@@ -267,6 +267,6 @@ describe("handleTtftTimeout — regression (no cooldownStore, DONT2)", () => {
     expect(client.callsTo("session.abort")).toHaveLength(1);
     expect(client.callsTo("session.revert")).toHaveLength(0);
     expect(client.callsTo("session.prompt")).toHaveLength(1);
-    expect(ctx.store.health.isInCooldown("a/one" as ModelKey)).toBe(true);
+    expect(ctx.store.health.isInCooldown("a/one" as ModelKey, "s1")).toBe(true);
   });
 });

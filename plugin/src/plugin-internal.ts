@@ -792,7 +792,7 @@ export async function handleChatMessage(
     ctx.primaryAgents.has(agentName) &&
     chain?.length &&
     !chain.includes(preflightKey) &&
-    ctx.store.health.isInCooldown(preflightKey)
+    ctx.store.health.isInCooldown(preflightKey, sessionId)
   ) {
     await readSessionIdentity(sessionId, client, ctx.store);
     pinnedChild = state.isSubagent === true;
@@ -1038,12 +1038,19 @@ export async function handleTtftTimeout(
       // Unlike session.error, a TTFT timeout has no provider error to
       // terminate the child. Abort only this stalled-child path so the parent
       // Task wait observes a terminal cancellation and regains control.
+      // A lone timeout cools the model for this child only, so the notice
+      // reports avoidance only when a relaunched child would also meet it.
+      const failedModel = result.cooldownTarget ?? null;
+      const shared =
+        failedModel !== null && ctx.store.health.isInCooldown(failedModel);
       await abortSubagentSession(ctx, client, sessionId, "ttft", {
         agent: agentName,
         reason: "ttft_timeout",
         cause: `no first token within ${ctx.config.ttftMs} ms (ttft_timeout)`,
-        failedModel: result.cooldownTarget ?? null,
-        cooldownMs: result.cooldownMs,
+        failedModel,
+        cooldownMs: shared
+          ? ctx.store.health.get(failedModel).cooldownUntil - Date.now()
+          : undefined,
         nextModel: result.fallbackModel ?? null,
       });
     }
@@ -1375,7 +1382,7 @@ async function advancePastUnavailableRung(
     state.currentModel,
     chain,
     state.fallbackDepth,
-    ctx.store.health,
+    ctx.store.health.forSession(sessionId),
     ctx.config.maxDepth,
     blocked,
     claudeUnavailableVeto(
@@ -1459,21 +1466,29 @@ async function handleFailureSignal(
     attributedAgent ??= attributed.agent;
   }
 
-  // Correlate failure copies by session, category, and available message ID.
-  // A V2 child retry that names the model and attempt collapses repeated
-  // deliveries of that pair, but permits distinct attempts or models.
+  // Scope both V2 keys to the failed model: even the same error and attempt
+  // can come from a second model after a switch. V1 still correlates its
+  // transient and persisted copies by category and available message ID.
   const isSubagent = v2Retry ? state.isSubagent === true : undefined;
-  const scopedRetry =
+  const scopedChildRetry =
     isSubagent && input.failedModel && input.retryAttempt !== undefined;
-  const familyKey = scopedRetry
+  const familyKey = scopedChildRetry
     ? JSON.stringify([input.sessionId, failedModel, input.retryAttempt])
-    : `${input.sessionId}\u0000${input.category}\u0000${messageId ?? ""}`;
+    : v2Retry && !isSubagent
+      ? JSON.stringify([
+          input.sessionId,
+          failedModel,
+          input.category,
+          messageId,
+        ])
+      : `${input.sessionId}\u0000${input.category}\u0000${messageId ?? ""}`;
   const identity = {
     sessionId: input.sessionId,
     messageId,
-    fingerprint: scopedRetry
-      ? JSON.stringify([input.fingerprint, failedModel])
-      : input.fingerprint,
+    fingerprint:
+      scopedChildRetry || (v2Retry && !isSubagent)
+        ? JSON.stringify([input.fingerprint, failedModel])
+        : input.fingerprint,
     familyKey,
   };
   let duplicate = false;
@@ -1499,7 +1514,11 @@ async function handleFailureSignal(
   // retry on a healthy rung already selected, without replaying side effects.
   if (
     duplicate &&
-    !(scopedRetry && state.currentModel && state.currentModel !== failedModel)
+    !(
+      scopedChildRetry &&
+      state.currentModel &&
+      state.currentModel !== failedModel
+    )
   ) {
     return undefined;
   }

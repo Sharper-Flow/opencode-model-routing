@@ -355,8 +355,17 @@ export async function attemptFallback(
       (!args.replayTail ||
         reason === "ttft_timeout" ||
         (args.failedModelPinned && !childLeftFailedModel));
+    // A V2 retry on the newly switched root model is a new failure, not
+    // a second report about the request that just sent us here.
+    const failedSelectedRoot =
+      !args.isSubagent &&
+      args.replayTail &&
+      args.failedModel &&
+      args.failedModel === current &&
+      current === state.lastServedModel;
     if (
       !selectedChildModel &&
+      !failedSelectedRoot &&
       store.sessions.isInDedupWindow(sessionId, config.dedupWindowMs)
     ) {
       logger.debug("fallback.skipped.dedup", { sessionId, reason });
@@ -452,9 +461,18 @@ export async function attemptFallback(
       // Promise.resolve() when no cooldownStore is wired, so the await is a
       // no-op in tests that don't exercise persistence. The promise never
       // rejects (fail-open per C1), so this await cannot throw.
-      await store.health.cooldown(cooldownTarget, cooldownMs, reason);
+      if (reason === "ttft_timeout") {
+        await store.health.recordTtftTimeout(
+          cooldownTarget,
+          sessionId,
+          cooldownMs,
+        );
+      } else {
+        await store.health.cooldown(cooldownTarget, cooldownMs, reason);
+      }
     }
 
+    const health = store.health.forSession(sessionId);
     // A late error stays on the selected rung only if that rung is still
     // admissible. Otherwise normal recovery resolves the next eligible rung,
     // still attributing the failure and its cooldown to the old model.
@@ -462,7 +480,7 @@ export async function attemptFallback(
       childLeftFailedModel &&
       isModelAdmissible(
         selectedChildModel,
-        store.health,
+        health,
         args.blocked,
         args.unavailableVeto,
         args.familyVeto,
@@ -492,7 +510,7 @@ export async function attemptFallback(
       cooldownTarget,
       chain,
       state.fallbackDepth,
-      store.health,
+      health,
       config.maxDepth,
       args.blocked,
       args.unavailableVeto,

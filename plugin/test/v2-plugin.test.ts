@@ -318,24 +318,28 @@ describe("V2 retry hook — fallback once, no duplicate replay", () => {
     const fixture = createMockV2Host({
       agents: { general: { fallback_models: CHAIN } },
     });
-    await setupV2Plugin(fixture.host);
+    const cleanup = await setupV2Plugin(fixture.host);
     const retry = fixture.mock.registeredHooks.get("retry")!;
+    const start = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    try {
+      const first = retryEvent();
+      await retry(first);
+      expect(fixture.mock.callsTo("session.switchModel").length).toBe(1);
+      expect(first.decision).toEqual({ retry: true, delay: 250 });
 
-    const first = retryEvent();
-    await retry(first);
-    expect(fixture.mock.callsTo("session.switchModel").length).toBe(1);
-    // The replay is the host retry on the switched model: approve one
-    // rescheduled attempt at a short delay.
-    expect(first.decision).toEqual({ retry: true, delay: 250 });
-    // The tail never interrupts; the V1 prompt surface never fires.
-    expect(fixture.mock.callsTo("session.interrupt").length).toBe(0);
-    expect(fixture.mock.callsTo("session.prompt").length).toBe(0);
-
-    // A duplicate copy of the same failure (same type/status/message/attempt)
-    // must not advance again — failure dedup collapses it before the replay.
-    await retry(retryEvent());
-    expect(fixture.mock.callsTo("session.switchModel").length).toBe(1);
-    expect(fixture.mock.callsTo("session.interrupt").length).toBe(0);
+      // A duplicate stays suppressed after the short fallback window expires.
+      clock.mockReturnValue(start + 3500);
+      const duplicate = retryEvent({ decision: { retry: false } });
+      await retry(duplicate);
+      expect(duplicate.decision).toEqual({ retry: false });
+      expect(fixture.mock.callsTo("session.switchModel").length).toBe(1);
+      expect(fixture.mock.callsTo("session.interrupt")).toEqual([]);
+      expect(fixture.mock.callsTo("session.prompt")).toEqual([]);
+    } finally {
+      clock.mockRestore();
+      cleanup?.();
+    }
   });
 
   test("a later attempt of the same category is a distinct failure and advances again", async () => {
@@ -406,7 +410,7 @@ describe("V2 retry hook — fallback once, no duplicate replay", () => {
     }
   });
 
-  test("root retains its dedup window for a different model and error category", async () => {
+  test("a late failure from the old root model cannot spend the next rung", async () => {
     const fixture = createMockV2Host({
       agents: { general: { fallback_models: [...CHAIN, "google/gemini"] } },
     });
@@ -421,7 +425,6 @@ describe("V2 retry hook — fallback once, no duplicate replay", () => {
 
       clock.mockReturnValue(start + 250);
       const second = retryEvent({
-        model: { providerID: "openai", id: "gpt-5.2" },
         error: { type: "APIError", status: 401, message: "Unauthorized" },
         attempt: 2,
         decision: { retry: false },
@@ -436,6 +439,90 @@ describe("V2 retry hook — fallback once, no duplicate replay", () => {
       cleanup?.();
     }
   });
+
+  for (const sameCategory of [true, false]) {
+    test(`immediate failure on the newly selected root model advances (${sameCategory ? "same" : "different"} category)`, async () => {
+      const fixture = createMockV2Host({
+        agents: { general: { fallback_models: [...CHAIN, "google/gemini"] } },
+      });
+      const cleanup = await setupV2Plugin(fixture.host, {
+        quotaBoundary: async () => null,
+      });
+      const start = Date.now();
+      const clock = spyOn(Date, "now").mockReturnValue(start);
+      const retry = fixture.mock.registeredHooks.get("retry")!;
+      const quota = {
+        type: "APIError",
+        status: 429,
+        message: "The usage limit has been reached",
+      };
+      try {
+        const first = retryEvent({ error: quota, decision: { retry: false } });
+        await retry(first);
+        expect(first.decision).toEqual({ retry: true, delay: 250 });
+
+        clock.mockReturnValue(start + 250);
+        const second = retryEvent({
+          model: { providerID: "openai", id: "gpt-5.2" },
+          error: sameCategory
+            ? quota
+            : { type: "APIError", status: 401, message: "Unauthorized" },
+          decision: { retry: false },
+        });
+        await retry(second);
+        expect(second.decision).toEqual({ retry: true, delay: 250 });
+
+        const last = retryEvent({
+          model: { providerID: "google", id: "gemini" },
+          error: quota,
+          decision: { retry: false },
+        });
+        await retry(last);
+        expect(last.decision).toEqual({ retry: false });
+        expect(fixture.mock.callsTo("session.switchModel")).toEqual([
+          { sessionID: "s1", model: { providerID: "openai", id: "gpt-5.2" } },
+          { sessionID: "s1", model: { providerID: "google", id: "gemini" } },
+        ]);
+      } finally {
+        clock.mockRestore();
+        cleanup?.();
+      }
+    });
+  }
+
+  for (const [status, message] of [
+    [429, "Too many requests"],
+    [429, "The usage limit has been reached"],
+    [500, "upstream exploded"],
+  ] as const) {
+    test(`a provider failure (${message}) cools the model for another session`, async () => {
+      const fixture = createMockV2Host({
+        agents: { general: { fallback_models: CHAIN } },
+      });
+      const cleanup = await setupV2Plugin(fixture.host, {
+        quotaBoundary: async () => null,
+      });
+      try {
+        await fixture.mock.registeredHooks.get("retry")?.(
+          retryEvent({ error: { type: "APIError", status, message } }),
+        );
+        await fixture.mock.registeredHooks.get("context")?.({
+          sessionID: "other",
+          agent: "general",
+          model: { providerID: "anthropic", id: "claude-opus-4-1" },
+        });
+        expect(fixture.mock.callsTo("session.switchModel")).toEqual([
+          { sessionID: "s1", model: { providerID: "openai", id: "gpt-5.2" } },
+          {
+            sessionID: "other",
+            model: { providerID: "openai", id: "gpt-5.2" },
+          },
+        ]);
+      } finally {
+        cleanup?.();
+      }
+    });
+  }
 
   for (const [category, error] of [
     [
@@ -968,6 +1055,64 @@ describe("V2 adapters", () => {
     ]);
     expect(mock.callsTo("session.prompt").length).toBe(0);
   });
+});
+
+describe("V2 TTFT cooldown at the registered hooks", () => {
+  for (const [name, stalledSessions] of [
+    ["one timeout stays local", ["s1"]],
+    ["two distinct sessions start a shared cooldown", ["s1", "s2"]],
+  ] as const) {
+    test(name, async () => {
+      const fixture = createMockV2Host({
+        agents: { general: { fallback_models: CHAIN } },
+        ttftMs: 10,
+      });
+      const interrupted = Promise.withResolvers<void>();
+      let remaining: number = stalledSessions.length;
+      spyOn(fixture.mock.session, "interrupt").mockImplementation(async () => {
+        if (--remaining === 0) interrupted.resolve();
+      });
+      const cleanup = await setupV2Plugin(fixture.host);
+      const context = fixture.mock.registeredHooks.get("context")!;
+      const contextEvent = (sessionID: string) => ({
+        sessionID,
+        agent: "general",
+        model: { providerID: "anthropic", id: "claude-opus-4-1" },
+      });
+      const switched = (sessionID: string) => ({
+        sessionID,
+        model: { providerID: "openai", id: "gpt-5.2" },
+      });
+      try {
+        for (const sessionID of stalledSessions) {
+          await context(contextEvent(sessionID));
+        }
+        await interrupted.promise;
+        expect(fixture.mock.callsTo("session.switchModel")).toEqual(
+          expect.arrayContaining(stalledSessions.map(switched)),
+        );
+        expect(fixture.mock.callsTo("session.switchModel")).toHaveLength(
+          stalledSessions.length,
+        );
+        await context(contextEvent("other"));
+        const otherSwitches = fixture.mock
+          .callsTo("session.switchModel")
+          .slice(stalledSessions.length);
+        expect(otherSwitches).toEqual(
+          stalledSessions.length === 1 ? [] : [switched("other")],
+        );
+        if (stalledSessions.length === 1) {
+          await context(contextEvent("s1"));
+          expect(fixture.mock.callsTo("session.switchModel")).toEqual([
+            switched("s1"),
+            switched("s1"),
+          ]);
+        }
+      } finally {
+        cleanup?.();
+      }
+    });
+  }
 });
 
 describe("V2 TTFT recovery — end-to-end through the timer entrance", () => {
