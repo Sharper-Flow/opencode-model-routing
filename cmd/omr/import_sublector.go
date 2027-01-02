@@ -96,6 +96,10 @@ func buildSublectorProposal(data []byte) (sublectorProposal, []string, error) {
 		if nameErr != nil {
 			return proposal, nil, fmt.Errorf("%s: %w", agent, nameErr)
 		}
+		// OpenCode's JSONC decoder does not preserve this as an own config key.
+		if name == "__proto__" {
+			return proposal, nil, fmt.Errorf("%s: agent_id cannot be preserved in OpenCode config", agent)
+		}
 		if strings.TrimFunc(name, isOpenCodeTrimSpace) == "" {
 			return proposal, nil, fmt.Errorf("%s: agent_id is blank after OpenCode trims it", agent)
 		}

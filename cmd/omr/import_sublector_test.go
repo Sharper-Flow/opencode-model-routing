@@ -161,6 +161,12 @@ func TestImportSublectorRejectsLoaderBlankAgentIDs(t *testing.T) {
 	}
 }
 
+func TestImportSublectorRejectsIncompatibleAgentID(t *testing.T) {
+	route := testRoute("alias", "sample", "ash", `{"status":"not-applicable"}`)
+	input := fmt.Sprintf(`{"agents":[{"agent_id":"valid","ranked":[%s]},{"agent_id":"__proto__","ranked":[%s]}]}`, route, route)
+	assertImportRejected(t, input, []string{"-"}, `agent "__proto__" (position 2)`, "agent_id cannot be preserved in OpenCode config")
+}
+
 func TestImportSublectorPreservesTabInVariant(t *testing.T) {
 	input := testRanking(testRoute("alias", "sample", "ash", `{"status":"applicable","level":"Literal\tTier-{env:}-{file:}"}`))
 	out, stderr, status := importProcess(t, input, "-")
