@@ -303,9 +303,12 @@ IDs, that each variant exists, and that you are entitled to use each model.
 
 Merge the parts you want by hand:
 
-1. Copy the proposed `agents.<name>.model` into your existing agent entry. If
-   that entry is under legacy `agent.<name>`, update only its `model` field or
-   migrate the whole entry to `agents.<name>`. A same-name native entry
+1. Copy the proposed `agents.<name>.model` into your existing agent entry.
+   If you keep a legacy `agent.<name>` entry, replace its `model` and remove
+   any sibling `variant`. Otherwise OpenCode 2 can reuse the old variant when
+   the proposed model has no `#variant`. Keep all unrelated settings. If
+   migrating to `agents.<name>`, migrate the whole entry without carrying over
+   the old variant and remove the legacy entry. A same-name native entry
    replaces the legacy entry rather than merging its fields.
 2. Copy `plugins[].options.agents.<name>.fallback_models` into the corresponding
    agent's options in your existing routing plugin entry. For a singleton

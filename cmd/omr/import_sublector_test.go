@@ -140,14 +140,24 @@ func TestImportSublectorAllEmpty(t *testing.T) {
 }
 
 func TestImportSublectorPreservesUnicodeNames(t *testing.T) {
-	input := `{"agents":[{"agent_id":"review-\ud83c\udf32","ranked":[
+	input := `{"agents":[{"agent_id":"\ufeffreview-\ud83c\udf32 ","ranked":[
   {"route_id":"alias","provider":"sample","provider_model_id":"ash",
     "effort":{"status":"applicable","level":"Exact-\ufffd-\ud83c\udf32"}}
 ]}]}`
 	out, stderr, status := importProcess(t, input, "-")
-	if status != 0 || stderr != "" || !strings.Contains(out, `"review-🌲":`) ||
+	if status != 0 || stderr != "" || strings.Count(out, "\"\ufeffreview-🌲 \":") != 2 ||
 		!strings.Contains(out, `"model": "sample/ash#Exact-�-🌲"`) {
 		t.Fatalf("exit=%d stdout=%q stderr=%q; want exact decoded agent and variant names", status, out, stderr)
+	}
+}
+
+func TestImportSublectorRejectsLoaderBlankAgentIDs(t *testing.T) {
+	route := testRoute("alias", "sample", "ash", `{"status":"not-applicable"}`)
+	for _, id := range []string{"\ufeff", " \t\ufeff\u00a0\u2028"} {
+		t.Run(fmt.Sprintf("%+q", id), func(t *testing.T) {
+			input := fmt.Sprintf(`{"agents":[{"agent_id":"valid","ranked":[%s]},{"agent_id":%q,"ranked":[%s]}]}`, route, id, route)
+			assertImportRejected(t, input, []string{"-"}, fmt.Sprintf("agent %q (position 2)", id), "agent_id is blank after OpenCode trims it")
+		})
 	}
 }
 

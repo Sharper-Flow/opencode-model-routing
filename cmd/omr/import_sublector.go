@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Sharper-Flow/opencode-model-routing/internal/config"
@@ -94,6 +95,9 @@ func buildSublectorProposal(data []byte) (sublectorProposal, []string, error) {
 		}
 		if nameErr != nil {
 			return proposal, nil, fmt.Errorf("%s: %w", agent, nameErr)
+		}
+		if strings.TrimFunc(name, isOpenCodeTrimSpace) == "" {
+			return proposal, nil, fmt.Errorf("%s: agent_id is blank after OpenCode trims it", agent)
 		}
 		if openCodeConfigSubstitution.MatchString(name) {
 			return proposal, nil, fmt.Errorf("%s: agent_id would trigger OpenCode config substitution", agent)
@@ -236,6 +240,12 @@ func rankLabel(kind string, index int, id string) string {
 		return fmt.Sprintf("%s %d", kind, index+1)
 	}
 	return fmt.Sprintf("%s %q (position %d)", kind, id, index+1)
+}
+
+// The routing plugin's String.trim() uses ECMAScript WhiteSpace and
+// LineTerminator, not Go's Unicode White_Space property.
+func isOpenCodeTrimSpace(r rune) bool {
+	return unicode.Is(unicode.Zs, r) || strings.ContainsRune("\t\v\f\n\r\u2028\u2029\ufeff", r)
 }
 
 // rankObject reads only the named fields. Unmarshaling into a struct or a map
