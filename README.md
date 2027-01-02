@@ -265,6 +265,47 @@ The plugin also strips legacy `fallback_models` from
 through a previewed, backed-up write — see [Config write
 safety](#config-write-safety).
 
+### Import a Sublector ranking
+
+`omr import-sublector` turns Sublector's rank JSON into a native OpenCode 2 JSON
+proposal. It prints the proposal to stdout without refreshing models or opening
+the TUI, and never writes config.
+
+```sh
+omr import-sublector rank.json > proposal.json
+omr import-sublector - < rank.json    # read from stdin
+```
+
+For each agent, identified by `agent_id`:
+
+- The first `ranked` route becomes the primary model. The remaining routes become
+  `fallback_models` in the same order, up to 8. `excluded` routes are ignored.
+- Each model key is `provider/provider_model_id`, not `route_id` or `aa_model_id`.
+- If effort applies to the primary route, its level is used unchanged as the
+  variant: [`provider/model#variant`](https://opencode.ai/docs/agents#model).
+- An agent with no ranked routes is left out of the proposal and named on stderr.
+
+The import fails with an error on stderr and no partial proposal if a fallback
+has applicable effort ([`fallback_models`](./schema/fallback-schema.json) cannot
+carry variants), an agent repeats a `provider/model` pair, a chain has more than
+8 fallbacks, or the ranking contains invalid data.
+
+The importer does not check your OpenCode config or model registry. Before using
+a proposal, confirm that the agent, provider and model IDs match your OpenCode
+IDs, that each variant exists, and that you are entitled to use each model.
+
+Merge the parts you want by hand:
+
+1. Copy `agents.<name>.model` into the corresponding entry in your config.
+2. Copy `plugins[].options.agents.<name>.fallback_models` into the corresponding
+   agent's options in your existing routing plugin entry. For a singleton
+   ranking, replace any old fallback chain with the proposed empty list.
+   Keep the plugin entry, its other options and the rest of your config.
+
+Do not overwrite your config with the proposal or add a second routing plugin
+entry. If you use the `plugin` tuple shown above, copy the chains into that tuple
+instead of adding a `plugins` entry.
+
 ### Blocked models
 
 `agents.<name>.blocked_models` lists exact `provider/model` keys the plugin
