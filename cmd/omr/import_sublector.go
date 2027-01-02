@@ -96,16 +96,6 @@ func buildSublectorProposal(data []byte) (sublectorProposal, []string, error) {
 		if nameErr != nil {
 			return proposal, nil, fmt.Errorf("%s: %w", agent, nameErr)
 		}
-		// OpenCode's JSONC decoder does not preserve this as an own config key.
-		if name == "__proto__" {
-			return proposal, nil, fmt.Errorf("%s: agent_id cannot be preserved in OpenCode config", agent)
-		}
-		if strings.TrimFunc(name, isOpenCodeTrimSpace) == "" {
-			return proposal, nil, fmt.Errorf("%s: agent_id is blank after OpenCode trims it", agent)
-		}
-		if openCodeConfigSubstitution.MatchString(name) {
-			return proposal, nil, fmt.Errorf("%s: agent_id would trigger OpenCode config substitution", agent)
-		}
 		if seen[name] {
 			return proposal, nil, fmt.Errorf("%s: duplicate agent_id", agent)
 		}
@@ -117,6 +107,16 @@ func buildSublectorProposal(data []byte) (sublectorProposal, []string, error) {
 		if len(ranked) == 0 {
 			empty = append(empty, name)
 			continue
+		}
+		// OpenCode's JSONC decoder does not preserve this as an own config key.
+		if name == "__proto__" {
+			return proposal, nil, fmt.Errorf("%s: agent_id cannot be preserved in OpenCode config", agent)
+		}
+		if strings.TrimFunc(name, isOpenCodeTrimSpace) == "" {
+			return proposal, nil, fmt.Errorf("%s: agent_id is blank after OpenCode trims it", agent)
+		}
+		if openCodeConfigSubstitution.MatchString(name) {
+			return proposal, nil, fmt.Errorf("%s: agent_id would trigger OpenCode config substitution", agent)
 		}
 		model, chain, err := buildSublectorChain(ranked)
 		if err != nil {

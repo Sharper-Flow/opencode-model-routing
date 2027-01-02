@@ -139,6 +139,28 @@ func TestImportSublectorAllEmpty(t *testing.T) {
 	}
 }
 
+func TestImportSublectorOmitsEmptyAgentsWithIncompatibleNames(t *testing.T) {
+	const noEffort = `{"status":"not-applicable"}`
+	valid := fmt.Sprintf(`{"agent_id":"reviewer","ranked":[%s,%s]}`,
+		testRoute("primary", "sample", "ash", noEffort),
+		testRoute("fallback", "sample", "cedar", noEffort))
+	want, stderr, status := importProcess(t, `{"agents":[`+valid+`]}`, "-")
+	if status != 0 || stderr != "" || want == "" {
+		t.Fatalf("valid chain: exit=%d stdout=%q stderr=%q", status, want, stderr)
+	}
+
+	agents := []string{valid}
+	var warnings strings.Builder
+	for _, name := range []string{"__proto__", " \t\ufeff\u00a0", "{env:SYNTHETIC_TOKEN}"} {
+		agents = append(agents, fmt.Sprintf(`{"agent_id":%q,"ranked":[]}`, name))
+		fmt.Fprintf(&warnings, "omr: import-sublector: agent %q has no ranked routes; omitted\n", name)
+	}
+	out, stderr, status := importProcess(t, `{"agents":[`+strings.Join(agents, ",")+`]}`, "-")
+	if status != 0 || out != want || stderr != warnings.String() {
+		t.Fatalf("mixed ranking: exit=%d stdout=%q stderr=%q; want unchanged proposal and one warning per empty agent", status, out, stderr)
+	}
+}
+
 func TestImportSublectorPreservesUnicodeNames(t *testing.T) {
 	input := `{"agents":[{"agent_id":"\ufeffreview-\ud83c\udf32 ","ranked":[
   {"route_id":"alias","provider":"sample","provider_model_id":"ash",
