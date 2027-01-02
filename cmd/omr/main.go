@@ -17,7 +17,13 @@ var runProgram = func(m tea.Model) (tea.Model, error) {
 }
 
 func main() {
-	if err := run(os.Stderr); err != nil {
+	var err error
+	if len(os.Args) > 1 && os.Args[1] == "import-sublector" {
+		err = runSublectorImport(os.Args[2:], os.Stdin, os.Stdout, os.Stderr)
+	} else {
+		err = run(os.Stderr)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
