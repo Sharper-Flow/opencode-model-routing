@@ -290,13 +290,23 @@ has applicable effort ([`fallback_models`](./schema/fallback-schema.json) cannot
 carry variants), an agent repeats a `provider/model` pair, a chain has more than
 8 fallbacks, or the ranking contains invalid data.
 
+Agent IDs and primary variant names must be literal. The importer rejects
+markers that can trigger [OpenCode config substitution](https://opencode.ai/docs/config#variables).
+
+In OpenCode 2, a subagent uses its configured model, or inherits the parent
+session's model if none is configured. Selecting a primary agent by ID does not
+change the separately selected session model.
+
 The importer does not check your OpenCode config or model registry. Before using
 a proposal, confirm that the agent, provider and model IDs match your OpenCode
 IDs, that each variant exists, and that you are entitled to use each model.
 
 Merge the parts you want by hand:
 
-1. Copy `agents.<name>.model` into the corresponding entry in your config.
+1. Copy the proposed `agents.<name>.model` into your existing agent entry. If
+   that entry is under legacy `agent.<name>`, update only its `model` field or
+   migrate the whole entry to `agents.<name>`. A same-name native entry
+   replaces the legacy entry rather than merging its fields.
 2. Copy `plugins[].options.agents.<name>.fallback_models` into the corresponding
    agent's options in your existing routing plugin entry. For a singleton
    ranking, replace any old fallback chain with the proposed empty list.

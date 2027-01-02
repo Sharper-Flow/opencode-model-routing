@@ -151,6 +151,53 @@ func TestImportSublectorPreservesUnicodeNames(t *testing.T) {
 	}
 }
 
+func TestImportSublectorPreservesTabInVariant(t *testing.T) {
+	input := testRanking(testRoute("alias", "sample", "ash", `{"status":"applicable","level":"Literal\tTier-{env:}-{file:}"}`))
+	out, stderr, status := importProcess(t, input, "-")
+	if status != 0 || stderr != "" || !strings.Contains(out, `"model": "sample/ash#Literal\tTier-{env:}-{file:}"`) {
+		t.Fatalf("exit=%d stdout=%q stderr=%q; want exact variant with a tab and literal empty markers", status, out, stderr)
+	}
+}
+
+func TestImportSublectorRejectsConfigSubstitutions(t *testing.T) {
+	plain := testRoute("alias", "sample", "ash", `{"status":"not-applicable"}`)
+	for _, tc := range []struct {
+		name    string
+		input   string
+		context []string
+	}{
+		{
+			name:    "env in agent ID after decoding",
+			input:   `{"agents":[{"agent_id":"reviewer-\u007benv:SYNTHETIC_TOKEN}","ranked":[` + plain + `]}]}`,
+			context: []string{`agent "reviewer-{env:SYNTHETIC_TOKEN}"`, "agent_id"},
+		},
+		{
+			name:    "file in agent ID",
+			input:   `{"agents":[{"agent_id":"{file:SYNTHETIC_TOKEN}","ranked":[` + plain + `]}]}`,
+			context: []string{`agent "{file:SYNTHETIC_TOKEN}"`, "agent_id"},
+		},
+		{
+			name:    "env in primary variant",
+			input:   testRanking(testRoute("alias", "sample", "ash", `{"status":"applicable","level":"Tier-{env:SYNTHETIC_TOKEN}"}`)),
+			context: []string{`agent "reviewer"`, `route "alias"`, "effort.level"},
+		},
+		{
+			name:    "file in primary variant",
+			input:   testRanking(testRoute("alias", "sample", "ash", `{"status":"applicable","level":"{file:SYNTHETIC_TOKEN}"}`)),
+			context: []string{`agent "reviewer"`, `route "alias"`, "effort.level"},
+		},
+		{
+			name:    "unterminated marker in primary variant",
+			input:   testRanking(testRoute("alias", "sample", "ash", `{"status":"applicable","level":"Tier-{env:"}`)),
+			context: []string{`agent "reviewer"`, `route "alias"`, "effort.level"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertImportRejected(t, tc.input, []string{"-"}, append(tc.context, "OpenCode config substitution")...)
+		})
+	}
+}
+
 func TestImportSublectorLimits(t *testing.T) {
 	routes := make([]string, 10)
 	keys := make([]string, len(routes))

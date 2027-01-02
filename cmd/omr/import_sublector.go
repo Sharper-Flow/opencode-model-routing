@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/Sharper-Flow/opencode-model-routing/internal/config"
@@ -95,6 +94,9 @@ func buildSublectorProposal(data []byte) (sublectorProposal, []string, error) {
 		}
 		if nameErr != nil {
 			return proposal, nil, fmt.Errorf("%s: %w", agent, nameErr)
+		}
+		if openCodeConfigSubstitution.MatchString(name) {
+			return proposal, nil, fmt.Errorf("%s: agent_id would trigger OpenCode config substitution", agent)
 		}
 		if seen[name] {
 			return proposal, nil, fmt.Errorf("%s: duplicate agent_id", agent)
@@ -212,14 +214,22 @@ func rankVariant(raw json.RawMessage, primary bool) (string, error) {
 		if !primary {
 			return "", fmt.Errorf("fallback cannot carry applicable effort %q", level)
 		}
-		if strings.Contains(level, "#") || strings.ContainsFunc(level, unicode.IsControl) {
+		if strings.Contains(level, "#") {
 			return "", fmt.Errorf("effort.level %q cannot be represented as a model variant", level)
+		}
+		if openCodeConfigSubstitution.MatchString(level) {
+			return "", fmt.Errorf("effort.level %q would trigger OpenCode config substitution", level)
 		}
 		return level, nil
 	default:
 		return "", fmt.Errorf("invalid effort.status %q", status)
 	}
 }
+
+// OpenCode scans JSON config text for {env:...} and {file:...} before
+// decoding it. Only an immediate '}' makes a marker harmless: an
+// unterminated marker can consume the closing quote and a later '}'.
+var openCodeConfigSubstitution = regexp.MustCompile(`\{(?:env|file):(?:[^}]|$)`)
 
 func rankLabel(kind string, index int, id string) string {
 	if id == "" {
